@@ -2066,7 +2066,12 @@ namespace eval ::xo {
     }
   }
 
-  proc is_ip {key} {
+  ad_proc -private is_ip {key} {
+    Classify a request monitor key as an IP address when it contains a dot
+    or colon. This is a heuristic for keys already collected by the monitor.
+    @param key Request monitor key.
+    @return Boolean classification.
+  } {
     expr { [string match "*.*" $key] || [string match "*:*" $key] }
   }
 
@@ -2084,7 +2089,10 @@ namespace eval ::xo {
     #
     # Yes, we have the "-reset" option.
     #
-    proc job_enqueue {cmd} {
+    ad_proc -private job_enqueue {cmd} {
+      Queue a request monitor command for asynchronous execution.
+      @param cmd Command and its arguments as a Tcl list.
+    } {
       nsv_lappend request_monitor jobs $cmd
     }
 
@@ -2099,7 +2107,10 @@ namespace eval ::xo {
     # Older version of NaviServer, so the classic approach via "ns_job
     # queue -detached async-cmd ...."
     #
-    proc job_enqueue {cmd} {
+    ad_proc -private job_enqueue {cmd} {
+      Queue a request monitor command for asynchronous execution.
+      @param cmd Command and its arguments as a Tcl list.
+    } {
       ns_job queue -detached async-cmd $cmd
     }
   }
