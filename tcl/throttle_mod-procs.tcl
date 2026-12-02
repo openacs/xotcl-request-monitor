@@ -2038,8 +2038,10 @@ namespace eval ::xo {
           set threadInfo [ns_server -server $s -pool $pool threads]
           lappend threadInfo waiting $waiting
           set poolName [expr {$pool eq "" ? "default" : "'$pool'"}]
+          set observedAt [clock format [clock seconds] -format {%Y-%m-%d %H:%M:%S %z}]
           set message ""
           append message \
+              "Observed at: $observedAt" \n \
               "Server '$s' on [ad_system_name]: " \
               "more than $maxWaiting requests are waiting " \
               "in connection pool $poolName ($threadInfo)" \n \
