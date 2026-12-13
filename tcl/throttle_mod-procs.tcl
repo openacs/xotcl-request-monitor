@@ -542,7 +542,9 @@ if {"async-cmd" ni [ns_job queues]} {
   #   next
   # }
 
-  throttle do throttler mixin {BanUser TraceLongCalls}
+  # Initialization already runs in this thread. A synchronous self-send
+  # would dispatch queued requests before the classes below are ready.
+  throttler mixin {BanUser TraceLongCalls}
 
   ############################
   # A simple counter class, which is able to aggregate values in some
