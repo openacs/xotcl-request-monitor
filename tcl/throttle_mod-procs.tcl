@@ -2031,7 +2031,9 @@ namespace eval ::xo {
         if {$pool in $excludePools} {
           continue
         }
-        set reqs [ns_server -server $s -pool $pool active]
+        if {[catch {ns_server -server $s -pool $pool active -timings} reqs]} {
+          set reqs [ns_server -server $s -pool $pool active]
+        }
         set waiting [ns_server -server $s -pool $pool waiting]
         set running [llength $reqs]
         if {$waiting >= $maxWaiting || $running >= $maxRunning} {
@@ -2039,6 +2041,21 @@ namespace eval ::xo {
           lappend threadInfo waiting $waiting
           set poolName [expr {$pool eq "" ? "default" : "'$pool'"}]
           set observedAt [clock format [clock seconds] -format {%Y-%m-%d %H:%M:%S %z}]
+          set requestLines {}
+          foreach req $reqs {
+            set timings [lindex $req 7]
+            set line [lrange $req 0 6]
+            if {[dict exists $timings phase]} {
+              set phases [list "phase=[dict get $timings phase]"]
+              foreach phase {queue filter run} {
+                set value [dict get $timings $phase]
+                set label [expr {$value eq "" ? "n/a" : [format "%.3f ms" [expr {$value * 1000}]]}]
+                lappend phases "$phase=$label"
+              }
+              append line "  \[[join $phases {, }]\]"
+            }
+            lappend requestLines $line
+          }
           set message ""
           append message \
               "Observed at: $observedAt" \n \
@@ -2046,7 +2063,7 @@ namespace eval ::xo {
               "more than $maxWaiting requests are waiting " \
               "in connection pool $poolName ($threadInfo)" \n \
               "Currently running requests:" \n \
-              "   " [join $reqs "\n   "] \n
+              "   " [join $requestLines "\n   "] \n
         }
       }
       if {$message ne ""} {
