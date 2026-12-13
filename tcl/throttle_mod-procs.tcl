@@ -2046,13 +2046,23 @@ namespace eval ::xo {
             set timings [lindex $req 7]
             set line [lrange $req 0 6]
             if {[dict exists $timings phase]} {
-              set phases [list "phase=[dict get $timings phase]"]
+              lappend line phase [dict get $timings phase]
               foreach phase {queue filter run} {
                 set value [dict get $timings $phase]
-                set label [expr {$value eq "" ? "n/a" : [format "%.3f ms" [expr {$value * 1000}]]}]
-                lappend phases "$phase=$label"
+                if {$value eq ""} {
+                  set label n/a
+                } else {
+                  set label 0s
+                  foreach {scale unit} {1.0 s 0.001 ms 0.000001 µs} {
+                    if {$value >= $scale} {
+                      set scaled [format %.2f [expr {$value / $scale}]]
+                      set label [string trimright [string trimright $scaled 0] .]$unit
+                      break
+                    }
+                  }
+                }
+                lappend line $phase $label
               }
-              append line "  \[[join $phases {, }]\]"
             }
             lappend requestLines $line
           }
