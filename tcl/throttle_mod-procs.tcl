@@ -426,6 +426,29 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     response_time_minutes add_url_stat $url [dict get $partialtimes ms] $key
   }
+  Throttle instproc timed_add_url_stat {submitted args} {
+    set started [clock clicks -microseconds]
+    :add_url_stat {*}$args
+    set finished [clock clicks -microseconds]
+
+    # Keep the budget in the throttle worker, where calls are serialized.
+    # Return timing data only for slow calls and cap the diagnostic volume.
+    if {$started < $submitted || $finished < $started
+        || $finished - $submitted < 100000} {
+      return {}
+    }
+    if {![info exists :urlStatTimingWindow]
+        || $finished - ${:urlStatTimingWindow} >= 5000000} {
+      set :urlStatTimingWindow $finished
+      set :urlStatTimingCount 0
+    }
+    if {${:urlStatTimingCount} >= 16} {
+      return {}
+    }
+    incr :urlStatTimingCount
+    return [list $started $finished]
+  }
+
   Throttle instforward report_url_stats response_time_minutes %proc
   Throttle instforward flush_url_stats  response_time_minutes %proc
   Throttle instforward last100          response_time_minutes %proc
@@ -1937,8 +1960,21 @@ throttle proc trace args {
   :get_context
   # :log "CT=[ns_set array [ns_conn outputheaders]] -- ${:url}"
 
-  :add_url_stat ${:method} ${:url} [:partialtimes] ${:requester} ${:pa} \
-      [ns_set iget [ns_conn outputheaders] Content-Type] [ns_conn pool]
+  set pool [ns_conn pool]
+  set statArgs [list ${:method} ${:url} [:partialtimes] ${:requester} ${:pa} \
+                    [ns_set iget [ns_conn outputheaders] Content-Type] $pool]
+  set submitted [clock clicks -microseconds]
+  set timing [:do throttler timed_add_url_stat $submitted {*}$statArgs]
+  if {$timing ne ""} {
+    set returned [clock clicks -microseconds]
+    lassign $timing started finished
+    if {$returned >= $finished} {
+      ns_log notice "request-monitor: slow add_url_stat [list \
+          pool [expr {$pool eq "" ? "default" : $pool}] \
+          wait_us [expr {$started - $submitted}] execution_us [expr {$finished - $started}] \
+          return_us [expr {$returned - $finished}] total_us [expr {$returned - $submitted}]]"
+    }
+  }
   unset :context_initialized
   return filter_ok
 }
