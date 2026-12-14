@@ -13,6 +13,23 @@ if {"async-cmd" ni [ns_job queues]} {
 
 ::xotcl::THREAD create throttle {
 
+  # Retire populated per-minute Users instances before recreating the
+  # worker classes. Each destructor calls Users decrRefCount to update
+  # shared accounting and may finalize activity tracking. XOTcl can
+  # remove the old class methods before invoking the old destructors
+  # during class recreation, so decrRefCount must still be available.
+  #
+  # Normal expiration and shutdown already destroy the instances while
+  # Users is intact. Counter and AsyncLogFile destructors only cancel
+  # their timer or close their handle, so they do not depend on methods
+  # or shared accounting on the class being recreated.
+  if {[::nsf::is class ::Users]} {
+    foreach obj [::Users info instances] {
+      $obj destroy
+    }
+    unset -nocomplain obj
+  }
+
   #
   # Never block the following provided Sec-Fetch-Dest values.
   #
