@@ -1606,32 +1606,61 @@ if {"async-cmd" ni [ns_job queues]} {
   }
 
   dump proc write {{-sync false}} {
-    set cmds [:collect]
-    if {$sync} {
-      set dumpFile [open ${:file} w]
-      puts -nonewline $dumpFile [join $cmds \n]\n
-      close $dumpFile
-    } else {
-      file delete -force -- ${:file}
-      set dumpFile [AsyncLogFile new -filename ${:file}]
-      #
-      # Write the content in smaller chunks.
-      #
-      foreach cmd $cmds {
-        $dumpFile write $cmd
+    set path ${:file}
+    set pending request-monitor:dump-pending
+    # Keep one snapshot in flight per file. A shutdown dump can be
+    # skipped if an earlier best-effort snapshot is still being written.
+    if {[nsv_incr $pending $path] != 1} {
+      nsv_incr $pending $path -1
+      return
+    }
+
+    set queued false
+    try {
+      # Collect in the owning interpreter. The background job receives
+      # the snapshot as data and does all the file I/O.
+      set command [list apply {{path cmds} {
+        set temp ""
+        try {
+          set out [file tempfile temp [file join [file dirname $path] .throttle-data.dump.XXXXXX]]
+          try {
+            foreach cmd $cmds {
+              puts $out $cmd
+            }
+          } finally {
+            close $out
+          }
+          file rename -force -- $temp $path
+          set temp ""
+        } finally {
+          if {$temp ne ""} {
+            catch {file delete -- $temp}
+          }
+        }
+      }} $path [:collect]]
+
+      if {$sync} {
+        {*}$command
+      } else {
+        ns_job queue -detached async-cmd [list apply {{command pending path} {
+          try {
+            {*}$command
+          } on error {message} {
+            ns_log warning "request-monitor: could not write throttle dump: $message"
+          } finally {
+            nsv_incr $pending $path -1
+          }
+        }} $command $pending $path]
+        set queued true
       }
-      $dumpFile destroy
+    } on error {message} {
+      ns_log warning "request-monitor: could not save throttle dump: $message"
+    } finally {
+      if {!$queued} {
+        nsv_incr $pending $path -1
+      }
     }
   }
-
-  # dump proc write {{-sync false}} {
-  #   # -sync is currently ignored
-  #   ns_job queue -detached async-cmd [subst {
-  #     set dumpFile \[open ${:file} w\]
-  #     puts \$dumpFile [list [join [:collect] \n]]
-  #     close \$dumpFile
-  #   }]
-  # }
 
   # initialization of Users class object
   #Users perDayCleanup
