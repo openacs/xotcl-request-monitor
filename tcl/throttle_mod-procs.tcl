@@ -742,7 +742,7 @@ if {"async-cmd" ni [ns_job queues]} {
 
   Counter user_count_day -timeoutMs [expr {71000*60}] -logging 1
   user_count_day proc end {} {
-    lassign [throttle users nr_users_per_day] auth ip
+    lassign [throttle users nr_users_per_day] ip auth
     set now [clock format [clock seconds]]
     #
     # The counter logs its intrinsic value (:c) anyhow, which are the
@@ -1040,13 +1040,39 @@ if {"async-cmd" ni [ns_job queues]} {
       return ""
     }
   }
+  # Keep the timestamp shards outside Users so that a hot reload can
+  # recreate the class without copying the large last-seen table.
+  namespace eval ::throttle_mod::timestamps {}
+
   Users proc last_click {uid} {
-    if {[info exists :timestamp($uid)]} {
-      return [set :timestamp($uid)]
-    } else {
-      return 0
+    upvar #0 ::throttle_mod::timestamps::shard[expr {[zlib crc32 $uid] & 255}] entries
+    return [expr {[info exists entries($uid)] ? $entries($uid) : 0}]
+  }
+
+  Users proc record_click {key when} {
+    upvar #0 ::throttle_mod::timestamps::shard[expr {[zlib crc32 $key] & 255}] entries
+    if {![info exists entries($key)]} {
+      if {[::xo::is_ip $key]} {incr :ip24} else {incr :auth24}
+    }
+    set entries($key) $when
+  }
+
+  Users proc forget_click {key} {
+    upvar #0 ::throttle_mod::timestamps::shard[expr {[zlib crc32 $key] & 255}] entries
+    if {[info exists entries($key)]} {
+      unset entries($key)
+      if {[::xo::is_ip $key]} {incr :ip24 -1} else {incr :auth24 -1}
     }
   }
+
+  Users proc timestamp_count {} {
+    set count 0
+    for {set shard 0} {$shard < 256} {incr shard} {
+      incr count [array size ::throttle_mod::timestamps::shard$shard]
+    }
+    return $count
+  }
+
   Users proc last_requests {uid} {
     set urls {}
     if {[info exists :pa($uid)]} {
@@ -1158,8 +1184,9 @@ if {"async-cmd" ni [ns_job queues]} {
       set seconds [expr {$now - [dict get $data start]}]
       set clicks [dict get $data clicks]
     } else {
-      if {[info exists :timestamp($key)]} {
-        set seconds [expr {$now - [set :timestamp($key)]}]
+      set last [:last_click $key]
+      if {$last != 0} {
+        set seconds [expr {$now - $last}]
         set clicks 0
       } else {
         ns_log warning "could not determine online duration <$key> <$pa> data <$data>"
@@ -1197,7 +1224,7 @@ if {"async-cmd" ni [ns_job queues]} {
       #
       # The user was already in a community.
       #
-      if {[$class exists timestamp($key)] && [$class set timestamp($key)] == $now } {
+      if {[$class last_click $key] == $now} {
         #
         # ignore clicks less than one-second interval (probably embedded content)
         #
@@ -1261,17 +1288,17 @@ if {"async-cmd" ni [ns_job queues]} {
       # not want to count this user twice, we assume, that this is the
       # same user, when the requests were within a short time period.
       #
-      if {[$class exists timestamp($pa)] && [clock seconds] - [$class set timestamp($pa)] < 60} {
+      set last [$class last_click $pa]
+      if {$last != 0 && [clock seconds] - $last < 60} {
         #ns_log notice "=== turn anonymous user from $pa into authenticated user $key"
 
         if {[$class exists user_in_community($pa)]} {
           $class set user_in_community($key) [$class set user_in_community($pa)]
         }
-        $class incr ip24 -1
-        $class set pa($key)        [$class set pa($pa)]
-        $class set timestamp($key) [$class set timestamp($pa)]
+        $class set pa($key) [$class set pa($pa)]
+        $class record_click $key $last
         $class unset pa($pa)
-        $class unset timestamp($pa)
+        $class forget_click $pa
         ns_log notice "UNSET timestamp($pa) turned into timestamp($key)"
       }
     }
@@ -1352,7 +1379,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # The global array "hits" keeps overall activity of the user.
     #
     $class incr hits($key)
-    $class set timestamp($key) [clock seconds]
+    $class record_click $key [clock seconds]
     #ns_log notice "[self] addKey ENDS  $class timestamp($key) [$class set timestamp($key)] counter $counter value [set $counter]"
   }
 
@@ -1419,16 +1446,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # This method is called whenever the user (key) was seen the first
     # time in the current minute.
     #
-    if {[incr :refcount($key)] == 1} {
-      #
-      # We saw the user for the first time ever, so increment as well
-      # the counters of logged-in and not logged-in users.... but not
-      # in cases, where the timestamp data was restored.
-      #
-      if {![info exists :timestamp($key)]} {
-        if {[::xo::is_ip $key]} {incr :ip24} {incr :auth24}
-      }
-    }
+    incr :refcount($key)
     set :pa($key) $pa
   }
 
@@ -1482,15 +1500,28 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
+  Users proc import_timestamps {} {
+    # Old dumps and the first upgrade reload supply an unsharded array.
+    if {[array exists :timestamp]} {
+      foreach key [array names :timestamp] {
+        set when [set :timestamp($key)]
+        unset :timestamp($key)
+        :record_click $key $when
+      }
+      unset :timestamp
+      return true
+    }
+    return false
+  }
+
   Users proc compute_nr_users_per_day {} {
-    #
-    # this method is just for maintenance issues and updates the
-    # aggregated values of the visitors
-    #
     set :ip24 0
     set :auth24 0
-    foreach i [array names :timestamp] {
-      if {[::xo::is_ip $i]} {incr :ip24} {incr :auth24}
+    for {set shard 0} {$shard < 256} {incr shard} {
+      upvar #0 ::throttle_mod::timestamps::shard$shard entries
+      foreach key [array names entries] {
+        if {[::xo::is_ip $key]} {incr :ip24} else {incr :auth24}
+      }
     }
   }
 
@@ -1498,14 +1529,16 @@ if {"async-cmd" ni [ns_job queues]} {
     return [list ${:ip24} ${:auth24}]
   }
   Users proc users_per_day {} {
-    set ip [list]; set auth [list]
-    foreach i [array names :timestamp] {
-      if {[::xo::is_ip $i]} {
-        set var ip
-      } else {
-        set var auth
+    set ip {}; set auth {}
+    for {set shard 0} {$shard < 256} {incr shard} {
+      upvar #0 ::throttle_mod::timestamps::shard$shard entries
+      foreach key [array names entries] {
+        if {[::xo::is_ip $key]} {
+          lappend ip [list $key $entries($key)]
+        } else {
+          lappend auth [list $key $entries($key)]
+        }
       }
-      lappend $var [list $i [set :timestamp($i)]]
     }
     return [list $ip $auth]
   }
@@ -1520,9 +1553,8 @@ if {"async-cmd" ni [ns_job queues]} {
     set maxdiff [expr {[throttler timeWindow] * 60}]
 
     foreach i [array names :pa] {
-      if {![info exists :timestamp($i)]
-        || ($now - [set :timestamp($i)] > $maxdiff)
-      } {
+      set last [:last_click $i]
+      if {$last == 0 || $now - $last > $maxdiff} {
         #ns_log notice "=== time_window_cleanup unsets pa($i)"
         unset -nocomplain :pa($i) :refcount($i) :expSmooth($i) :switches($i)
       }
@@ -1536,29 +1568,25 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Users proc perDayCleanup {} {
-    #
-    # Get rid of overdue elements.
-    #
-    :time_window_cleanup
-    #
-    # Refresh per day counter.
-    #
-    set :ip24 0
-    set :auth24 0
-    set secsPerDay [expr {3600*24}]
-    set now [clock seconds]
-    foreach i [array names :timestamp] {
-      if {$now - [set :timestamp($i)] > $secsPerDay} {
-        unset :timestamp($i)
-      } else {
-        if {[::xo::is_ip $i]} {incr :ip24} {incr :auth24}
+  Users proc expire_timestamp_shard {shard cutoff} {
+    upvar #0 ::throttle_mod::timestamps::shard$shard entries
+    foreach key [array names entries] {
+      if {$entries($key) < $cutoff} {
+        unset entries($key)
+        if {[::xo::is_ip $key]} {incr :ip24 -1} else {incr :auth24 -1}
       }
     }
-    #
-    # Save a dump, in case we have an unexpected restart.
-    #
-    #ns_log notice "=== auth24 perDayCleanup -> ${:ip24} ${:auth24}"
+  }
+
+  Users proc expire_next_timestamp_shard {shard} {
+    :expire_timestamp_shard $shard [expr {[clock seconds] - 86400}]
+    # Yield between shards. A full pass takes about 64 seconds plus
+    # time spent on other worker events.
+    after 250 [list ::Users expire_next_timestamp_shard [expr {($shard + 1) & 255}]]
+  }
+
+  Users proc perDayCleanup {} {
+    :time_window_cleanup
     dump write
   }
 
@@ -1584,8 +1612,6 @@ if {"async-cmd" ni [ns_job queues]} {
   Object create dump
   dump set file ${logdir}/throttle-data.dump
   dump proc read {} {
-    # make sure, timestamp exists as an array
-    array set Users::timestamp [list]
     if {[ad_file readable ${:file}]} {
       # in case of disk-full, the file might be damaged, so make sure,
       # we can continue
@@ -1595,6 +1621,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     # The dump file data is merged with maybe preexisting data
     # make sure to adjust the counters and timings.
+    Users import_timestamps
     Users time_window_cleanup
     Users compute_nr_users_per_day
     #
@@ -1632,6 +1659,68 @@ if {"async-cmd" ni [ns_job queues]} {
     return $cmds
   }
 
+  dump proc write_chunk {temporary path shard cmds} {
+    set mode [expr {$shard == 0 ? {WRONLY CREAT EXCL} : {WRONLY APPEND}}]
+    set out [open $temporary $mode 0600]
+    try {
+      foreach cmd $cmds {
+        puts $out $cmd
+      }
+    } finally {
+      close $out
+    }
+    if {$shard == 255} {
+      file rename -force -- $temporary $path
+    }
+  }
+
+  dump proc checkpoint_chunk {path temporary shard} {
+    set state request-monitor:dump-state
+    set pending request-monitor:dump-pending
+    if {$shard > 0} {
+      if {![nsv_get $state $temporary status]} {return}
+      if {$status eq "writing"} {
+        after 10 [list ::dump checkpoint_chunk $path $temporary $shard]
+        return
+      }
+    }
+    try {
+      set cmds [expr {$shard == 0 ? [:collect] : {}}]
+      set var ::throttle_mod::timestamps::shard$shard
+      lappend cmds [list array set $var [array get $var]]
+      # Copy this procedure body into the job. The job interpreter need
+      # not have the worker's objects and owns all normal file I/O.
+      set command [list apply [list {temporary path shard cmds} [:info body write_chunk]] \
+                       $temporary $path $shard $cmds]
+      nsv_set $state $temporary writing
+      ns_job queue -detached async-cmd [list apply {{command state pending temporary path shard} {
+        set keepGoing false
+        try {
+          {*}$command
+          set keepGoing [expr {$shard < 255}]
+        } on error {message} {
+          ns_log warning "request-monitor: could not write throttle dump: $message"
+        } finally {
+          if {$keepGoing} {
+            nsv_set $state $temporary ready
+          } else {
+            catch {file delete -- $temporary}
+            nsv_unset -nocomplain $state $temporary
+            nsv_incr $pending $path -1
+          }
+        }
+      }} $command $state $pending $temporary $path $shard]
+      if {$shard < 255} {
+        after 10 [list ::dump checkpoint_chunk $path $temporary [expr {$shard + 1}]]
+      }
+    } on error {message} {
+      catch {file delete -- $temporary}
+      nsv_unset -nocomplain $state $temporary
+      nsv_incr $pending $path -1
+      ns_log warning "request-monitor: could not queue throttle dump: $message"
+    }
+  }
+
   dump proc write {{-sync false}} {
     set path ${:file}
     set pending request-monitor:dump-pending
@@ -1642,50 +1731,23 @@ if {"async-cmd" ni [ns_job queues]} {
       return
     }
 
-    set queued false
+    set temporary $path.[ns_uuid].tmp
+    if {!$sync} {
+      :checkpoint_chunk $path $temporary 0
+      return
+    }
     try {
-      # Collect in the owning interpreter. The background job receives
-      # the snapshot as data and does all the file I/O.
-      set command [list apply {{path cmds} {
-        set temp ""
-        try {
-          set out [file tempfile temp [file join [file dirname $path] .throttle-data.dump.XXXXXX]]
-          try {
-            foreach cmd $cmds {
-              puts $out $cmd
-            }
-          } finally {
-            close $out
-          }
-          file rename -force -- $temp $path
-          set temp ""
-        } finally {
-          if {$temp ne ""} {
-            catch {file delete -- $temp}
-          }
-        }
-      }} $path [:collect]]
-
-      if {$sync} {
-        {*}$command
-      } else {
-        ns_job queue -detached async-cmd [list apply {{command pending path} {
-          try {
-            {*}$command
-          } on error {message} {
-            ns_log warning "request-monitor: could not write throttle dump: $message"
-          } finally {
-            nsv_incr $pending $path -1
-          }
-        }} $command $pending $path]
-        set queued true
+      for {set shard 0} {$shard < 256} {incr shard} {
+        set cmds [expr {$shard == 0 ? [:collect] : {}}]
+        set var ::throttle_mod::timestamps::shard$shard
+        lappend cmds [list array set $var [array get $var]]
+        :write_chunk $temporary $path $shard $cmds
       }
     } on error {message} {
       ns_log warning "request-monitor: could not save throttle dump: $message"
     } finally {
-      if {!$queued} {
-        nsv_incr $pending $path -1
-      }
+      catch {file delete -- $temporary}
+      nsv_incr $pending $path -1
     }
   }
 
@@ -1773,13 +1835,20 @@ if {"async-cmd" ni [ns_job queues]} {
 
   set throttleCountersDone [clock clicks -microseconds]
   if {$throttleInitMode eq "reload"} {
-    array set Users::timestamp {}
     foreach command $savedUsers {
       {*}$command
     }
     unset -nocomplain savedUsers command
+    if {[Users import_timestamps]} {
+      Users compute_nr_users_per_day
+    }
   } else {
     dump read
+  }
+  # This timer belongs to the persistent worker and survives a reload.
+  if {$throttleInitMode eq "startup" || ![info exists ::throttle_mod::expiry_started]} {
+    after 250 [list ::Users expire_next_timestamp_shard 0]
+    set ::throttle_mod::expiry_started true
   }
   set throttleDumpDone [clock clicks -microseconds]
 
