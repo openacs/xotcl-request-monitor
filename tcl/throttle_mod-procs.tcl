@@ -12,6 +12,8 @@ if {"async-cmd" ni [ns_job queues]} {
 }
 
 ::xotcl::THREAD create throttle {
+  set throttleInitStart [clock clicks -microseconds]
+  set throttleInitMode [expr {[::nsf::is class ::Users] ? "reload" : "startup"}]
 
   # Remove our old execution traces before retiring and recreating objects.
   if {[info exists ::throttle_mod::timed_commands]} {
@@ -40,6 +42,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     unset -nocomplain obj
   }
+  set throttleRetireDone [clock clicks -microseconds]
 
   #
   # Never block the following provided Sec-Fetch-Dest values.
@@ -1697,6 +1700,7 @@ if {"async-cmd" ni [ns_job queues]} {
   }
   loadAvg updateValue
 
+  set throttleRebuildDone [clock clicks -microseconds]
   set tail [::util::which tail]
   if {[ad_file readable ${logdir}/counter.log] && $tail ne ""} {
     #
@@ -1733,7 +1737,9 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   # Read in the last dump data
   #
+  set throttleCountersDone [clock clicks -microseconds]
   dump read
+  set throttleDumpDone [clock clicks -microseconds]
 
   #
   # Add an exit handler to write out the dump, when this thread goes
@@ -1817,6 +1823,18 @@ if {"async-cmd" ni [ns_job queues]} {
     lappend ::throttle_mod::timed_commands $command $isObject
   }
   unset command isObject
+
+  set throttleInitDone [clock clicks -microseconds]
+  ns_log notice "request-monitor: throttle initialization [list \
+      mode $throttleInitMode \
+      retire_us [expr {$throttleRetireDone - $throttleInitStart}] \
+      rebuild_us [expr {$throttleRebuildDone - $throttleRetireDone}] \
+      counters_us [expr {$throttleCountersDone - $throttleRebuildDone}] \
+      dump_us [expr {$throttleDumpDone - $throttleCountersDone}] \
+      finalize_us [expr {$throttleInitDone - $throttleDumpDone}] \
+      total_us [expr {$throttleInitDone - $throttleInitStart}]]"
+  unset throttleInitMode throttleInitStart throttleRetireDone throttleRebuildDone \
+      throttleCountersDone throttleDumpDone throttleInitDone
 
   #ns_log notice "============== Thread initialized ===================="
 
