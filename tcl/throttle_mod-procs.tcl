@@ -1052,7 +1052,12 @@ if {"async-cmd" ni [ns_job queues]} {
   Users proc record_click {key when} {
     upvar #0 ::throttle_mod::timestamps::shard[expr {[zlib crc32 $key] & 255}] entries
     if {![info exists entries($key)]} {
-      if {[::xo::is_ip $key]} {incr :ip24} else {incr :auth24}
+      if {[::xo::is_ip $key]} {
+        incr :ip24
+      } else {
+        incr :auth24
+        set ::throttle_mod::timestamps::authenticated($key) 1
+      }
     }
     set entries($key) $when
   }
@@ -1061,7 +1066,12 @@ if {"async-cmd" ni [ns_job queues]} {
     upvar #0 ::throttle_mod::timestamps::shard[expr {[zlib crc32 $key] & 255}] entries
     if {[info exists entries($key)]} {
       unset entries($key)
-      if {[::xo::is_ip $key]} {incr :ip24 -1} else {incr :auth24 -1}
+      if {[::xo::is_ip $key]} {
+        incr :ip24 -1
+      } else {
+        incr :auth24 -1
+        unset -nocomplain ::throttle_mod::timestamps::authenticated($key)
+      }
     }
   }
 
@@ -1517,17 +1527,62 @@ if {"async-cmd" ni [ns_job queues]} {
   Users proc compute_nr_users_per_day {} {
     set :ip24 0
     set :auth24 0
+    upvar #0 ::throttle_mod::timestamps::authenticated authenticated
+    array unset authenticated
+    array set authenticated {}
     for {set shard 0} {$shard < 256} {incr shard} {
       upvar #0 ::throttle_mod::timestamps::shard$shard entries
       foreach key [array names entries] {
-        if {[::xo::is_ip $key]} {incr :ip24} else {incr :auth24}
+        if {[::xo::is_ip $key]} {
+          incr :ip24
+        } else {
+          incr :auth24
+          set authenticated($key) 1
+        }
       }
     }
+    unset -nocomplain ::throttle_mod::timestamps::index_remaining
   }
 
   Users proc nr_users_per_day {} {
     return [list ${:ip24} ${:auth24}]
   }
+
+  Users proc authenticated_users_per_day {} {
+    set rows {}
+    foreach key [array names ::throttle_mod::timestamps::authenticated] {
+      lappend rows [list $key [:last_click $key]]
+    }
+    return [dict create counts [:nr_users_per_day] rows $rows \
+                indexed [expr {![info exists ::throttle_mod::timestamps::index_remaining]}]]
+  }
+
+  Users proc all_users_per_day_page {page} {
+    set pageSize 100
+    set pageCount [expr {max(1, (${:ip24} + ${:auth24} + $pageSize - 1) / $pageSize)}]
+    set page [expr {min(max(1, $page), $pageCount)}]
+    set offset [expr {($page - 1) * $pageSize}]
+    set rows {}
+
+    # Skip preceding shards by size. Sort keys only in shards that supply
+    # rows for this page, in a fixed order independent of array iteration.
+    for {set shard 0} {$shard < 256 && [llength $rows] < $pageSize} {incr shard} {
+      upvar #0 ::throttle_mod::timestamps::shard$shard entries
+      set size [array size entries]
+      if {$offset >= $size} {
+        incr offset -$size
+        continue
+      }
+      set last [expr {$offset + $pageSize - [llength $rows] - 1}]
+      foreach key [lrange [lsort -ascii [array names entries]] $offset $last] {
+        lappend rows [list $key $entries($key)]
+      }
+      set offset 0
+    }
+
+    return [dict create counts [:nr_users_per_day] rows $rows page $page pageCount $pageCount]
+  }
+
   Users proc users_per_day {} {
     set ip {}; set auth {}
     for {set shard 0} {$shard < 256} {incr shard} {
@@ -1570,11 +1625,24 @@ if {"async-cmd" ni [ns_job queues]} {
 
   Users proc expire_timestamp_shard {shard cutoff} {
     upvar #0 ::throttle_mod::timestamps::shard$shard entries
+    upvar #0 ::throttle_mod::timestamps::authenticated authenticated
+    upvar #0 ::throttle_mod::timestamps::index_remaining indexRemaining
+    set buildIndex [info exists indexRemaining]
     foreach key [array names entries] {
       if {$entries($key) < $cutoff} {
         unset entries($key)
-        if {[::xo::is_ip $key]} {incr :ip24 -1} else {incr :auth24 -1}
+        if {[::xo::is_ip $key]} {
+          incr :ip24 -1
+        } else {
+          incr :auth24 -1
+          unset -nocomplain authenticated($key)
+        }
+      } elseif {$buildIndex && ![::xo::is_ip $key]} {
+        set authenticated($key) 1
       }
+    }
+    if {$buildIndex && [incr indexRemaining -1] == 0} {
+      unset indexRemaining
     }
   }
 
@@ -1841,6 +1909,11 @@ if {"async-cmd" ni [ns_job queues]} {
     unset -nocomplain savedUsers command
     if {[Users import_timestamps]} {
       Users compute_nr_users_per_day
+    } elseif {![array exists ::throttle_mod::timestamps::authenticated]} {
+      # On upgrade, index the existing shards during the regular expiry
+      # sweep so the reload can finish without a full scan.
+      array set ::throttle_mod::timestamps::authenticated {}
+      set ::throttle_mod::timestamps::index_remaining 256
     }
   } else {
     dump read

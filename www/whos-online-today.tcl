@@ -7,6 +7,7 @@ ad_page_contract {
 } -query {
   {orderby:token,optional "date,desc"}
   {all:boolean,optional,notnull 0}
+  {page:naturalnum,optional,notnull 1}
 } -properties {
   title:onevalue
   context:onevalue
@@ -16,42 +17,54 @@ set title "Who was online today?"
 set context [list "Who was online today"]
 
 set admin [acs_user::site_wide_admin_p]
-#set admin 0
+set actions {}
+set rows {}
+set page_count ""
+set previous_url ""
+set next_url ""
+set index_notice ""
+set base_url [ad_conn url]
 
-set label(0) "Authenticated only"
-set tooltip(0) "Show authenticated users only"
-set label(1) all
-set tooltip(1) "Show all users"
-set all [expr {!$all}]
-set url [export_vars -base [ad_conn url] {all}]
+if {!$admin} {
+  set counts [throttle users nr_users_per_day]
+} elseif {$all} {
+  set result [throttle users all_users_per_day_page $page]
+  set counts [dict get $result counts]
+  set rows [dict get $result rows]
+  set page [dict get $result page]
+  set page_count [dict get $result pageCount]
+  if {$page > 1} {
+    set previous_url [export_vars -base $base_url {all orderby {page {[expr {$page - 1}]}}}]
+  }
+  if {$page < $page_count} {
+    set next_url [export_vars -base $base_url {all orderby {page {[expr {$page + 1}]}}}]
+  }
+  set actions [list Action new -label "Authenticated only" -url [export_vars -base $base_url {orderby}]]
+} else {
+  set result [throttle users authenticated_users_per_day]
+  set counts [dict get $result counts]
+  set rows [dict get $result rows]
+  if {![dict get $result indexed]} {
+    set index_notice "The authenticated-user list is being rebuilt. The counts are current."
+  }
+  set actions [list Action new -label "All users" -url [export_vars -base $base_url {{all 1} orderby}]]
+}
 
 TableWidget create t1 \
-    -actions [subst {
-      Action new -label "$label($all)" -url $url -tooltip "$tooltip($all)"
-    }] \
+    -actions $actions \
     -columns [subst {
       AnchorField name  -label "User" -orderby name
       HiddenField date
       Field last -label "Last Activity" -html { align right } \
           -orderby date
       }] \
-    -no_data "no registered online today"
+    -no_data "No users to display"
 
-
-set users [list]
-lassign [throttle users users_per_day] ip auth
-if {!$all} {
-  set elements [concat $ip $auth]
-} {
-  set elements $auth
-}
-set summary "We noticed in [expr {[llength $ip]+[llength $auth]}] users in total, containing [llength $auth] authenticated users"
-
-set now_ansi  [lc_clock_to_ansi [clock seconds]]
-
+lassign $counts ip auth
+set summary "We noticed [expr {$ip + $auth}] users in total, including $auth authenticated users."
 set xowiki_p [expr {[namespace which ::xowiki::utility] ne ""}]
 
-foreach element $elements {
+foreach element $rows {
   lassign $element user_id timestamp
   set user_info [xo::request_monitor_user_info $user_id]
 
@@ -59,21 +72,10 @@ foreach element $elements {
                            [::xowiki::utility pretty_age -timestamp $timestamp] :
                            [lc_clock_to_ansi $timestamp]
                          }]
-  lappend users [list [dict get $user_info label] \
-                     [dict get $user_info url] \
-                     $timestamp \
-                     $last_activity \
-                    ]
-}
-
-
-foreach e $users {
-  if {$admin} {
-    t1 add  -name   [lindex $e 0] \
-        -name.href  [lindex $e 1] \
-        -date       [lindex $e 2] \
-        -last       [lindex $e 3] \
-      }
+  t1 add -name      [dict get $user_info label] \
+      -name.href    [dict get $user_info url] \
+      -date         $timestamp \
+      -last         $last_activity
 }
 
 lassign [split $orderby ,] att order
