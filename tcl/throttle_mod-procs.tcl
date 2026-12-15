@@ -457,21 +457,6 @@ if {"async-cmd" ni [ns_job queues]} {
     :add_url_stat {*}$args
     set finished [clock clicks -microseconds]
 
-    # Keep the budget in the throttle worker, where calls are serialized.
-    # Return timing data only for slow calls and cap the diagnostic volume.
-    if {$started < $submitted || $finished < $started
-        || $finished - $submitted < 100000} {
-      return {}
-    }
-    if {![info exists :urlStatTimingWindow]
-        || $finished - ${:urlStatTimingWindow} >= 5000000} {
-      set :urlStatTimingWindow $finished
-      set :urlStatTimingCount 0
-    }
-    if {${:urlStatTimingCount} >= 16} {
-      return {}
-    }
-    incr :urlStatTimingCount
     return [list $started $finished]
   }
 
@@ -1978,32 +1963,55 @@ throttle proc postauth args {
   }
 }
 throttle proc trace args {
+  set entered [clock clicks -microseconds]
   # :log "+++ [self proc] <$args> [ad_conn url] [:partialtimes] [ns_conn isconnected]"
   #
-  # OpenACS 5.2 bypasses for requests to /resources the user filter,
-  # thesefore, the pre- or postauth are not called in these cases, but
+  # OpenACS bypasses for requests to /resources the user filter,
+  # therefore, the pre- or postauth are not called in these cases, but
   # only trace.  So we have to make sure we have the needed context
   # here.
   #
   :get_context
-  # :log "CT=[ns_set array [ns_conn outputheaders]] -- ${:url}"
+  set contextDone [clock clicks -microseconds]
 
   set pool [ns_conn pool]
   set statArgs [list ${:method} ${:url} [:partialtimes] ${:requester} ${:pa} \
                     [ns_set iget [ns_conn outputheaders] Content-Type] $pool]
   set submitted [clock clicks -microseconds]
   set timing [:do throttler timed_add_url_stat $submitted {*}$statArgs]
-  if {$timing ne ""} {
-    set returned [clock clicks -microseconds]
-    lassign $timing started finished
-    if {$returned >= $finished} {
-      ns_log notice "request-monitor: slow add_url_stat [list \
-          pool [expr {$pool eq "" ? "default" : $pool}] \
-          wait_us [expr {$started - $submitted}] execution_us [expr {$finished - $started}] \
-          return_us [expr {$returned - $finished}] total_us [expr {$returned - $submitted}]]"
+  set returned [clock clicks -microseconds]
+  unset :context_initialized
+
+  set traceUs [expr {$returned - $entered}]
+  if {$traceUs >= 100000 && $contextDone >= $entered && $submitted >= $contextDone
+      && $returned >= $submitted} {
+    # Share one budget across connection workers. Only slow calls touch
+    # the shared counters, and each new bucket removes stale entries.
+    set array request-monitor:trace-timing:[ns_info server]
+    set bucket [expr {[clock seconds] / 5}]
+    set count [nsv_incr $array $bucket]
+    if {$count == 1} {
+      foreach old [nsv_array names $array] {
+        if {$old < $bucket - 1} {
+          nsv_unset -nocomplain $array $old
+        }
+      }
+    }
+    if {$count <= 16} {
+      set roundTripUs [expr {$returned - $submitted}]
+      set operation [expr {$roundTripUs >= 100000 ? "add_url_stat" : "throttle trace"}]
+      set fields [list pool [expr {$pool eq "" ? "default" : $pool}] \
+                      context_us [expr {$contextDone - $entered}] \
+                      prepare_us [expr {$submitted - $contextDone}] \
+                      total_us $roundTripUs trace_us $traceUs]
+      lassign $timing started finished
+      if {$started ne "" && $started >= $submitted && $finished >= $started && $returned >= $finished} {
+        lappend fields wait_us [expr {$started - $submitted}] \
+            execution_us [expr {$finished - $started}] return_us [expr {$returned - $finished}]
+      }
+      ns_log notice "request-monitor: slow $operation $fields"
     }
   }
-  unset :context_initialized
   return filter_ok
 }
 
