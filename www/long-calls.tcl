@@ -168,6 +168,9 @@ proc ::xo::request_monitor_recent_slow_calls {path lines readsize native timingI
 set section ns/server/[ns_info server]/module/nslog
 set slowLog [ns_config $section slowlogfile ""]
 set native [expr {$slowLog ne ""}]
+foreach {count size} {2000 500000 5000 1000000 10000 2000000} {
+    set readsize_$count [expr {$native ? "" : "&amp;readsize=$size"}]
+}
 set timingIndex -1
 set rollfmt ""
 if {$native} {
