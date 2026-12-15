@@ -182,7 +182,16 @@ if {"async-cmd" ni [ns_job queues]} {
 
   # open the used log-files
   AsyncLogFile create counter.log
-  AsyncLogFile create long-calls.log
+  # nslog already records slow requests when configured. Keep the
+  # counters and pool remapping, and avoid a second write from this worker.
+  set ::native_slow_log [expr {
+    [ns_config ns/server/[ns_info server]/module/nslog slowlogfile ""] ne ""
+  }]
+  if {!$::native_slow_log} {
+    AsyncLogFile create long-calls.log
+  } elseif {[::nsf::is object ::long-calls.log]} {
+    ::long-calls.log destroy
+  }
   AsyncLogFile create switches.log
 
   #
@@ -543,27 +552,29 @@ if {"async-cmd" ni [ns_job queues]} {
       }
       incr ::count(longcalls:$color)
 
-      #
-      # Add query to URL, truncate in case it is not too long.
-      #
-      set ql [string length $query]
-      if {$ql > 0} {
-        if {$ql < 80} {
-          set loggedUrl $url?$query
+      if {!$::native_slow_log} {
+        #
+        # Add query to URL, truncate in case it is not too long.
+        #
+        set ql [string length $query]
+        if {$ql > 0} {
+          if {$ql < 80} {
+            set loggedUrl $url?$query
+          } else {
+            set loggedUrl $url?[string range $query 0 77]...
+          }
         } else {
-          set loggedUrl $url?[string range $query 0 77]...
+          set loggedUrl $url
         }
-      } else {
-        set loggedUrl $url
-      }
 
-      #
-      # Log to log/long-calls.log. Append the connection thread name,
-      # which is also the request identifier used in the access log.
-      # Keep the existing fields in place for readers of older records.
-      #
-      if {[catch {:log [list $loggedUrl $partialtimes $key $pa $content_type $pool [ns_thread name]]} errorMsg]} {
-        ns_log error "long-call error: $errorMsg"
+        #
+        # Log to log/long-calls.log. Append the connection thread name,
+        # which is also the request identifier used in the access log.
+        # Keep the existing fields in place for readers of older records.
+        #
+        if {[catch {:log [list $loggedUrl $partialtimes $key $pa $content_type $pool [ns_thread name]]} errorMsg]} {
+          ns_log error "long-call error: $errorMsg"
+        }
       }
 
     }

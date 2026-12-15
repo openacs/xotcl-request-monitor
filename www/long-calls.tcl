@@ -45,34 +45,143 @@ nsf::proc ::xo::colorize_slow_calls {-fast:required -warning:required -danger:re
     }
 }
 
-set long_calls_file [file dirname [ns_info log]]/long-calls.log
-set filesize [ad_file size $long_calls_file]
+# Parse a private long-calls record or a native nslog record for the
+# Long Calls page. Return an empty list for an incomplete or invalid record.
+proc ::xo::request_monitor_slow_log_record {line native timingIndex} {
+    if {!$native} {
+        if {[catch {lassign $line wday mon day hours tz year dash url time uid ip contentType pool}]
+            || $dash ne "--"
+            || [catch {clock scan "$year $mon $day $hours $tz" -format "%Y %b %d %H:%M:%S %z"} end]} {
+            return {}
+        }
+        if {![string is double -strict $time]} {
+            if {[catch {dict get $time queuetime} queue]
+                || [catch {dict get $time filtertime} filter]
+                || [catch {dict get $time runtime} run]} {
+                return {}
+            }
+            foreach value [list $queue $filter $run] {
+                if {![string is double -strict $value]} {return {}}
+            }
+        }
+        return [list $url $time $uid $ip $pool $end]
+    }
 
-set F [open $long_calls_file]
-if {$readsize < $filesize} {
-    seek $F -$readsize end
+    if {![regexp {^(\S+) (\S+) ("[^"]*"|\S+) \[([^\]]+)\] "((?:[^"\\]|\\.)*)" [0-9]{3} [0-9]+(?: (.*))?$} \
+              $line . ip identifier uid stamp request tail] || $request eq ""} {
+        return {}
+    }
+    if {[string is wideinteger -strict $stamp]} {
+        set end $stamp
+    } elseif {[catch {clock scan $stamp -format "%d/%b/%Y:%H:%M:%S %z"} end]} {
+        return {}
+    }
+    set pool unknown
+    if {[regexp {^-conn:[^:]+:([^:]*):[0-9]+:[0-9]+-$} $identifier . name]} {
+        set pool [expr {$name eq "default" ? "" : $name}]
+    }
+    set url $request
+    regexp {^\S+ (.+) HTTP/[0-9.]+$} $request . url
+    set query [string first ? $url]
+    if {$query >= 0 && [string length $url] - $query > 80} {
+        set url [string range $url 0 [expr {$query + 78}]]...
+    }
+
+    set time ""
+    if {$timingIndex >= 0} {
+        # The timing field follows any combined-log and elapsed-time fields.
+        # Extra headers can follow it and may themselves contain numbers.
+        set fields [regexp -all -inline {"(?:[^"\\]|\\.)*"|[^[:space:]"]+} $tail]
+        set partial [lindex $fields $timingIndex]
+        if {[regexp {^"([0-9]+(?:\.[0-9]+)?) [0-9]+(?:\.[0-9]+)? ([0-9]+(?:\.[0-9]+)?) ([0-9]+(?:\.[0-9]+)?) ([0-9]+(?:\.[0-9]+)?)"$} \
+                  $partial . start queue filter run]} {
+            set time [dict create start $start queuetime $queue filtertime $filter runtime $run]
+        }
+    }
+    return [list $url $time $uid $ip $pool $end]
 }
-set c [read $F]; close $F
 
-set offsets [regexp -indices -all -inline \n $c]
-set offset [lindex $offsets end-$lines 0]
-if {$offset eq ""} {
-    #
-    # Trim potential partial lines
-    #
-    set offset [lindex $offsets 0 0]
+# Read complete records from the current log and recent NaviServer rotations.
+# Use a shared byte budget across the files, newest first.
+proc ::xo::request_monitor_recent_slow_calls {path lines readsize native timingIndex rollfmt} {
+    set candidates {}
+    if {$native} {
+        set prefix [file tail $path].
+        foreach file [glob -nocomplain -types f -directory [file dirname $path] *] {
+            set name [file tail $file]
+            if {[string first $prefix $name] != 0} {continue}
+            set suffix [string range $name [string length $prefix] end]
+            if {[regexp {^[0-9]+$} $suffix]} {
+                # NaviServer's numbered rotations use zero-padded suffixes.
+                scan $suffix %d number
+                if {[catch {file mtime $file} modified]} {continue}
+                lappend candidates [list $modified [expr {-$number}] $file]
+            } elseif {$rollfmt ne "" && ![catch {clock scan $suffix -format $rollfmt} date]} {
+                if {[catch {file mtime $file} modified]} {continue}
+                lappend candidates [list $modified $date $file]
+            }
+        }
+        set candidates [lsort -integer -decreasing -index 0 \
+                            [lsort -integer -decreasing -index 1 $candidates]]
+    }
+    set remaining [expr {min($readsize, 16777216)}]
+    set records {}
+    foreach file [linsert [lmap candidate [lrange $candidates 0 15] {lindex $candidate 2}] 0 $path] {
+        if {[llength $records] >= $lines || $remaining <= 0} {break}
+        if {[catch {open $file rb} channel]} {continue}
+        try {
+            seek $channel 0 end
+            set size [tell $channel]
+            set length [expr {min($size, $remaining)}]
+            set offset [expr {$size - $length}]
+            set atBoundary 1
+            if {$offset > 0} {
+                seek $channel [expr {$offset - 1}] start
+                set atBoundary [expr {[read $channel 1] eq "\n"}]
+            }
+            seek $channel $offset start
+            set data [read $channel $length]
+        } on error {} {
+            continue
+        } finally {
+            close $channel
+        }
+        incr remaining -[string length $data]
+        set parts [split $data \n]
+        # The final part is empty after a newline, or an unfinished record.
+        foreach line [lreverse [lrange $parts [expr {!$atBoundary}] end-1]] {
+            set record [::xo::request_monitor_slow_log_record \
+                            [encoding convertfrom utf-8 $line] $native $timingIndex]
+            if {$record ne ""} {
+                lappend records $record
+                if {[llength $records] >= $lines} {break}
+            }
+        }
+    }
+    return $records
 }
-set c1 [string range $c $offset+1 end]
-set logLines [lreverse [split $c1 \n]]
 
-#
-# Determine the pools which where used in line range of the log lines,
-# that we are looking at?
-#
+set section ns/server/[ns_info server]/module/nslog
+set slowLog [ns_config $section slowlogfile ""]
+set native [expr {$slowLog ne ""}]
+set timingIndex -1
+set rollfmt ""
+if {$native} {
+    set long_calls_file [file join [ns_server logdir] $slowLog]
+    set rollfmt [ns_config $section rollfmt ""]
+    if {[ns_config -bool $section logpartialtimes false]} {
+        set timingIndex [expr {([ns_config -bool $section logcombined true] ? 2 : 0)
+                              + ([ns_config -bool $section logreqtime false] ? 1 : 0)}]
+    }
+} else {
+    set long_calls_file [file dirname [ns_info log]]/long-calls.log
+}
+set records [::xo::request_monitor_recent_slow_calls $long_calls_file $lines $readsize \
+                 $native $timingIndex $rollfmt]
+
 set foundPoolsDict ""
-foreach line $logLines {
-    if {$line eq ""} continue
-    dict set foundPoolsDict [lindex $line 12] 1
+foreach record $records {
+    dict set foundPoolsDict [lindex $record 4] 1
 }
 #
 # Remember pool settings for the number-of-lines filter
@@ -124,73 +233,59 @@ template::head::add_style -style {
 }
 
 set rows ""
-foreach line $logLines {
-    if {$line eq ""} continue
-    # The trailing request identifier is absent in older log records;
-    # lassign sets it to an empty string in that case.
-    lassign $line wday mon day hours tz year dash url time uid ip contentType pool requestIdentifier
+foreach record $records {
+    lassign $record url durations uid ip pool logged_end
     if {$pool ni $pools} {
         continue
     }
     set userinfo [::xo::userid_link $uid]
     set iplink [subst {<a href="[export_vars -base ip-info {ip}]">[ns_quotehtml $ip]</a>}]
-    if {[llength $time] > 1} {
-        set queuetime  [dict get $time queuetime]
-        set filtertime [dict get $time filtertime]
-        set runtime    [dict get $time runtime]
-        set totaltime  [format %8.6f [expr {$queuetime + $filtertime + $runtime}]]
-
-        if {[dict exists $time start]} {
-            #
-            # We have the precise start time.
-            #
-            set s0 [dict get $time start]
-            set timestamp_start [ns_time format $s0]
+    set timestamp_end $logged_end
+    lassign {"" "" "" ""} queuetime filtertime runtime totaltime
+    array set color {queuetime "" filtertime "" runtime "" totaltime ""}
+    if {[llength $durations] > 1} {
+        set queuetime  [dict get $durations queuetime]
+        set filtertime [dict get $durations filtertime]
+        set runtime    [dict get $durations runtime]
+        set totaltime  [format %.6f [expr {$queuetime + $filtertime + $runtime}]]
+        if {[dict exists $durations start]} {
+            set timestamp_start [ns_time format [dict get $durations start]]
+            if {!$native} {
+                set timestamp_end [expr {$timestamp_start + $totaltime}]
+            }
         } else {
-            #
-            # We have only the end time precise to the second (legacy
-            # data). Also in these cases, compute the approximate
-            # start time by subtracting from the end time the total
-            # runtime.
-            #
-            #set start_old "$hours.000000"
-            set timestamp_end [clock scan "$year $mon $day $hours" -format "%Y %b %d %H:%M:%S"].000001
-            set timestamp_start [expr {$timestamp_end-($queuetime + $filtertime + $runtime)}]
+            set timestamp_start [expr {$timestamp_end - $totaltime}]
         }
-        set start_secs [ns_time seconds $timestamp_start]
-        set start_msecs [string range 000000[ns_time microseconds $timestamp_start] end-5 end]
-        set start [clock format $start_secs -format "%H:%M:%S"].$start_msecs
-        #ns_log notice "start $start timestamp_start $timestamp_start start_msecs '$start_msecs'"
-
-        set timestamp_end [expr {$timestamp_start + $queuetime + $filtertime + $runtime}]
-        set end_secs [ns_time seconds $timestamp_end]
-        set end_msecs [string range 000000[ns_time microseconds $timestamp_end] end-5 end]
-        set end [clock format $end_secs -format "%H:%M:%S"].$end_msecs
-
-        set request_time_title [clock format $start_secs -format "%Y %b %d\n%H:%M:%S"].$start_msecs
-        append request_time_title " -\n" [clock format $end_secs -format "%H:%M:%S"].$end_msecs
 
         set color(queuetime)  [::xo::colorize_slow_calls -fast 0.001 -warning 0.50 -danger 1.00 $queuetime]
         set color(filtertime) [::xo::colorize_slow_calls -fast 0.010 -warning 1.00 -danger 2.00 $filtertime]
         set color(runtime)    [::xo::colorize_slow_calls -fast 0.010 -warning 5.00 -danger 10.00 $runtime]
-        set color(totaltime)  [::xo::colorize_slow_calls -fast 0.010 -warning 5.00 -danger 10.00 $totaltime]
+    } elseif {$durations ne ""} {
+        set totaltime $durations
+        set timestamp_start [expr {$timestamp_end - $totaltime}]
     } else {
-        lassign {"" "" "" ""} start queuetime filtertime runtime
-        lassign {"" "" ""}    color(queuetime) color(filtertime) color(runtime)
-        set totaltime $time
-        set color(totaltime)  [::xo::colorize_slow_calls -fast 0.010 -warning 3.00 -danger 10.00 $totaltime]
+        set timestamp_start ""
     }
-    if {$time < 6000} {
-        set class info
-    } elseif {$time < 10000} {
-        set class warning
-    } else {
-        set class danger
+    if {$totaltime ne ""} {
+        set color(totaltime) [::xo::colorize_slow_calls -fast 0.010 -warning 5.00 -danger 10.00 $totaltime]
+    }
+    set end_secs [ns_time seconds $timestamp_end]
+    set end [clock format $end_secs -format "%H:%M:%S"]
+    if {!$native} {
+        append end .[format %06d [ns_time microseconds $timestamp_end]]
+    }
+    set request_time_title [clock format $end_secs -format "%Y %b %d\n%H:%M:%S"]
+    if {$timestamp_start ne ""} {
+        set start_secs [ns_time seconds $timestamp_start]
+        set start [clock format $start_secs -format "%H:%M:%S"].[format %06d [ns_time microseconds $timestamp_start]]
+        set request_time_title "[clock format $start_secs -format {%Y %b %d}] $start - $end"
     }
     set request [ns_quotehtml $url]
     set request [::xo::regsub_eval {user_id=([0-9]+)} $request {::xo::subst_user_link user_id= \1} user_id=]
     #ns_log notice "start $start [string length $start] end $end [string length $end]"
-    if {$by_starttime} {
+    if {$by_starttime && $timestamp_start eq ""} {
+        set time "—"
+    } elseif {$by_starttime} {
         set daydiff [expr {[clock format $start_secs -format %J] - [clock format $now -format %J]}]
         set prefix [expr {$daydiff == 0 ? "" : "<span class='daydiff'>${daydiff}d </span>"}]
         set time $prefix$start
@@ -207,14 +302,16 @@ foreach line $logLines {
         <td class='text-right text-end $color(totaltime)'><strong>$totaltime</strong></td>
         <td class='text-right text-end $color(totaltime)'>$userinfo</td>
         <td class='$color(totaltime)'>$iplink</td>
-        <td class='$color(totaltime)'>$pool</td>
+        <td class='$color(totaltime)'>[ns_quotehtml $pool]</td>
         <td class='$color(totaltime)'>$request</td>
         </tr>
     }]
     if {$by_starttime} {
-        append order_start($timestamp_start) $row \n
+        set sort_time [expr {$timestamp_start eq "" ? 0 : $timestamp_start}]
+        append order_start($sort_time) $row \n
     } elseif {$order in {queuetime filtertime runtime totaltime}} {
-        append order_${order}([set $order]) $row \n
+        set sort_time [expr {[set $order] eq "" ? -1 : [set $order]}]
+        append order_${order}($sort_time) $row \n
     } else {
         append rows $row
     }
