@@ -124,38 +124,42 @@ proc ::xo::request_monitor_recent_slow_calls {path lines readsize native timingI
         set candidates [lsort -integer -decreasing -index 0 \
                             [lsort -integer -decreasing -index 1 $candidates]]
     }
-    set remaining [expr {min($readsize, 16777216)}]
+    set remaining 16777216
+    set chunkSize [expr {max(4096, min($readsize, 2097152))}]
     set records {}
-    foreach file [linsert [lmap candidate [lrange $candidates 0 15] {lindex $candidate 2}] 0 $path] {
+    foreach file [linsert [lmap candidate $candidates {lindex $candidate 2}] 0 $path] {
         if {[llength $records] >= $lines || $remaining <= 0} {break}
         if {[catch {open $file rb} channel]} {continue}
         try {
             seek $channel 0 end
-            set size [tell $channel]
-            set length [expr {min($size, $remaining)}]
-            set offset [expr {$size - $length}]
-            set atBoundary 1
-            if {$offset > 0} {
-                seek $channel [expr {$offset - 1}] start
-                set atBoundary [expr {[read $channel 1] eq "\n"}]
+            set offset [tell $channel]
+            set leading ""
+            while {$offset > 0 && $remaining > 0 && [llength $records] < $lines} {
+                set length [expr {min($chunkSize, $offset, $remaining)}]
+                incr offset -$length
+                seek $channel $offset start
+                set data [read $channel $length]
+                incr remaining -$length
+                if {[string length $data] != $length} {break}
+
+                # Carry a record split at the start of this block into the
+                # next block. Drop the trailing fragment at the live EOF.
+                set parts [split $data$leading \n]
+                if {[llength $parts] == 1} {continue}
+                set leading [lindex $parts 0]\n
+                foreach line [lreverse [lrange $parts [expr {$offset > 0}] end-1]] {
+                    set record [::xo::request_monitor_slow_log_record \
+                                    [encoding convertfrom utf-8 $line] $native $timingIndex]
+                    if {$record ne ""} {
+                        lappend records $record
+                        if {[llength $records] >= $lines} {break}
+                    }
+                }
             }
-            seek $channel $offset start
-            set data [read $channel $length]
         } on error {} {
             continue
         } finally {
             close $channel
-        }
-        incr remaining -[string length $data]
-        set parts [split $data \n]
-        # The final part is empty after a newline, or an unfinished record.
-        foreach line [lreverse [lrange $parts [expr {!$atBoundary}] end-1]] {
-            set record [::xo::request_monitor_slow_log_record \
-                            [encoding convertfrom utf-8 $line] $native $timingIndex]
-            if {$record ne ""} {
-                lappend records $record
-                if {[llength $records] >= $lines} {break}
-            }
         }
     }
     return $records
