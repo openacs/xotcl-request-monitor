@@ -44,6 +44,30 @@ if {"async-cmd" ni [ns_job queues]} {
   }
   set throttleRetireDone [clock clicks -microseconds]
 
+  # On reload, carry over the live state after retiring the old Users
+  # buckets. Keep it as Tcl values. The initializer recreates the objects
+  # and their timers, so retain statistics rather than timer handles or
+  # configuration parameters.
+  if {$throttleInitMode eq "reload"} {
+    set savedUsers [dump collect]
+    set savedCounters {}
+    set savedUrlEpoch [UrlCounter set seconds]
+    foreach counter [Counter info instances -closure] {
+      foreach var {c t stats trend last} {
+        if {[$counter exists $var]} {
+          dict lappend savedCounters $counter [list set $var [$counter set $var]]
+        }
+      }
+      foreach var {stat cnt last100} {
+        if {[$counter array exists $var]} {
+          dict lappend savedCounters $counter [list array set $var [$counter array get $var]]
+        }
+      }
+    }
+    unset -nocomplain counter var
+  }
+  set throttleSnapshotDone [clock clicks -microseconds]
+
   #
   # Never block the following provided Sec-Fetch-Dest values.
   #
@@ -1701,44 +1725,62 @@ if {"async-cmd" ni [ns_job queues]} {
   loadAvg updateValue
 
   set throttleRebuildDone [clock clicks -microseconds]
-  set tail [::util::which tail]
-  if {[ad_file readable ${logdir}/counter.log] && $tail ne ""} {
-    #
-    # Populate the counters from log file
-    #
-    ns_log notice "+++ request-monitor: initialize counters"
-
-    # Create the file to load. This is per hour = 60*3 + 2 lines
-    set number_of_lines [expr {182 * [trend-elements]}]
-
-    try {
-      exec $tail -n $number_of_lines ${logdir}/counter.log >${logdir}/counter-new.log
-      set f [open $logdir/counter-new.log]
-      while {-1 != [gets $f line]} {
-        regexp {(.*) -- (.*) ::(.*) (.*)} $line match timestamp server counter value
-        #ns_log notice "$counter add_value $timestamp $value"
-        if {[nsf::is object $counter]} {
-          $counter add_value $timestamp $value
-        } elseif {![info exists complain($counter)]} {
-          ns_log notice "request-monitor: ignore reload of value $value for counter $counter"
-          set complain($counter) 1
+  if {$throttleInitMode eq "reload"} {
+    UrlCounter set seconds $savedUrlEpoch
+    foreach counter [Counter info instances -closure] {
+      if {[dict exists $savedCounters $counter]} {
+        foreach command [dict get $savedCounters $counter] {
+          $counter {*}$command
         }
       }
-    } on error {errorMsg} {
-      ns_log Warning "+++ request-monitor: error initializing counters: $errorMsg"
-    } finally {
-      if {[info exists f]} {
-        close $f
-        unset f
+    }
+    unset -nocomplain savedCounters savedUrlEpoch counter command
+  } else {
+    set tail [::util::which tail]
+    if {[ad_file readable ${logdir}/counter.log] && $tail ne ""} {
+      #
+      # Populate the counters from log file
+      #
+      ns_log notice "+++ request-monitor: initialize counters"
+
+      # Create the file to load. This is per hour = 60*3 + 2 lines
+      set number_of_lines [expr {182 * [trend-elements]}]
+
+      try {
+        exec $tail -n $number_of_lines ${logdir}/counter.log >${logdir}/counter-new.log
+        set f [open $logdir/counter-new.log]
+        while {-1 != [gets $f line]} {
+          regexp {(.*) -- (.*) ::(.*) (.*)} $line match timestamp server counter value
+          #ns_log notice "$counter add_value $timestamp $value"
+          if {[nsf::is object $counter]} {
+            $counter add_value $timestamp $value
+          } elseif {![info exists complain($counter)]} {
+            ns_log notice "request-monitor: ignore reload of value $value for counter $counter"
+            set complain($counter) 1
+          }
+        }
+      } on error {errorMsg} {
+        ns_log Warning "+++ request-monitor: error initializing counters: $errorMsg"
+      } finally {
+        if {[info exists f]} {
+          close $f
+          unset f
+        }
       }
     }
+
   }
 
-  #
-  # Read in the last dump data
-  #
   set throttleCountersDone [clock clicks -microseconds]
-  dump read
+  if {$throttleInitMode eq "reload"} {
+    array set Users::timestamp {}
+    foreach command $savedUsers {
+      {*}$command
+    }
+    unset -nocomplain savedUsers command
+  } else {
+    dump read
+  }
   set throttleDumpDone [clock clicks -microseconds]
 
   #
@@ -1828,12 +1870,13 @@ if {"async-cmd" ni [ns_job queues]} {
   ns_log notice "request-monitor: throttle initialization [list \
       mode $throttleInitMode \
       retire_us [expr {$throttleRetireDone - $throttleInitStart}] \
-      rebuild_us [expr {$throttleRebuildDone - $throttleRetireDone}] \
+      snapshot_us [expr {$throttleSnapshotDone - $throttleRetireDone}] \
+      rebuild_us [expr {$throttleRebuildDone - $throttleSnapshotDone}] \
       counters_us [expr {$throttleCountersDone - $throttleRebuildDone}] \
       dump_us [expr {$throttleDumpDone - $throttleCountersDone}] \
       finalize_us [expr {$throttleInitDone - $throttleDumpDone}] \
       total_us [expr {$throttleInitDone - $throttleInitStart}]]"
-  unset throttleInitMode throttleInitStart throttleRetireDone throttleRebuildDone \
+  unset throttleInitMode throttleInitStart throttleRetireDone throttleSnapshotDone throttleRebuildDone \
       throttleCountersDone throttleDumpDone throttleInitDone
 
   #ns_log notice "============== Thread initialized ===================="
