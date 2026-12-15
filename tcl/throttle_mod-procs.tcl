@@ -13,6 +13,17 @@ if {"async-cmd" ni [ns_job queues]} {
 
 ::xotcl::THREAD create throttle {
 
+  # Remove our old execution traces before retiring and recreating objects.
+  if {[info exists ::throttle_mod::timed_commands]} {
+    foreach {command isObject} $::throttle_mod::timed_commands {
+      if {[info commands $command] ne ""} {
+        trace remove execution $command {enter leave} \
+            [list ::throttle_mod::worker_timing $command $isObject]
+      }
+    }
+    unset command isObject
+  }
+
   # Retire populated per-minute Users instances before recreating the
   # worker classes. Each destructor calls Users decrRefCount to update
   # shared accounting and may finalize activity tracking. XOTcl can
@@ -1710,6 +1721,73 @@ if {"async-cmd" ni [ns_job queues]} {
 
     ns_log notice "::throttle: shutdown complete"
   }
+
+  # These execution traces run in the throttle worker. They see the
+  # object calls made by both synchronous sends and the monitor's timers.
+  # Only the outermost traced call is logged, so nested calls do not
+  # count the same time twice or exhaust the diagnostic budget.
+  proc ::throttle_mod::worker_timing {target isObject command args} {
+    variable timing_depth
+    variable timing_started
+    variable timing_window
+    variable timing_count
+
+    if {[lindex $args end] eq "enter"} {
+      if {[incr timing_depth] == 1} {
+        set timing_started [clock clicks -microseconds]
+      }
+      return
+    }
+    if {[incr timing_depth -1] != 0} {
+      return
+    }
+
+    set finished [clock clicks -microseconds]
+    set durationUs [expr {$finished - $timing_started}]
+    if {$durationUs < 100000} {
+      return
+    }
+    set now [clock microseconds]
+    set window [expr {$now / 5000000}]
+    if {$window != $timing_window} {
+      set timing_window $window
+      set timing_count 0
+    }
+    if {$timing_count >= 16} {
+      return
+    }
+    incr timing_count
+
+    # Log the registered command and method only, never callback arguments.
+    set operation $target
+    if {$isObject && ![catch {lindex $command 1} method]
+        && [regexp {^[[:alnum:]_:-]{1,48}$} $method]} {
+      lappend operation $method
+    }
+    ns_log notice "request-monitor: slow throttle worker [list \
+        operation $operation started_at_us [expr {$now - $durationUs}] \
+        duration_us $durationUs code [lindex $args 0]]"
+  }
+
+  set ::throttle_mod::timing_depth 0
+  set ::throttle_mod::timing_window -1
+  set ::throttle_mod::timed_commands {}
+  foreach command {
+    ::throttler ::Users ::dump ::loadAvg ::seconds ::minutes ::hours
+    ::response_time_minutes ::response_time_hours
+    ::user_count_minutes ::user_count_hours
+    ::authenticated_count_minutes ::authenticated_count_hours
+    ::xo::unmap_pool ::throttle_mod::unmap_pool
+  } {
+    if {[info commands $command] eq ""} {
+      continue
+    }
+    set isObject [::nsf::is object $command]
+    trace add execution $command {enter leave} \
+        [list ::throttle_mod::worker_timing $command $isObject]
+    lappend ::throttle_mod::timed_commands $command $isObject
+  }
+  unset command isObject
 
   #ns_log notice "============== Thread initialized ===================="
 
