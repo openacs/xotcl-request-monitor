@@ -37,6 +37,9 @@ if {"async-cmd" ni [ns_job queues]} {
   # their timer or close their handle, so they do not depend on methods
   # or shared accounting on the class being recreated.
   if {[::nsf::is class ::Users]} {
+    if {[::Users exists retirement_queue]} {
+      ::Users finish_retirements
+    }
     foreach obj [::Users info instances] {
       $obj destroy
     }
@@ -922,6 +925,8 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   Users set ip24 0
   Users set auth24 0
+  Users set retirement_queue {}
+  Users set retirement_serial 0
 
   Users ad_proc active {-full:switch}  {
 
@@ -944,19 +949,32 @@ if {"async-cmd" ni [ns_job queues]} {
 
     @return list with detailed user info
   } {
+    set inactive [:inactive_retirements]
+    set keys [array names :pa]
+    if {$inactive ne {}} {
+      set keys [lmap key $keys {
+        if {[dict exists $inactive $key]} {continue}
+        set key
+      }]
+    }
     if {$full} {
       set info [list]
-      foreach key [array names :pa] {
+      set retiring [expr {[array size ::throttle_mod::minute_retirements] > 0}]
+      foreach key $keys {
         set entry [list $key [set :pa($key)]]
         foreach var [list timestamp hits expSmooth switches] {
           set k ${var}($key)
-          lappend entry [expr {[info exists :$k] ? [set :$k] : 0}]
+          set value [expr {[info exists :$k] ? [set :$k] : 0}]
+          if {$retiring && $var eq "hits" && [info exists :refcount($key)]} {
+            incr value -[:pending_retired_hits $key]
+          }
+          lappend entry $value
         }
         lappend info $entry
       }
       return $info
     } else {
-      return [array names :pa]
+      return $keys
     }
   }
   Users proc unknown { obj args } {
@@ -965,7 +983,7 @@ if {"async-cmd" ni [ns_job queues]} {
   Users ad_proc nr_active {} {
     @return number of active users (in time window)
   } {
-    return [array size :pa]
+    return [expr {[array size :pa] - [dict size [:inactive_retirements]]}]
   }
   Users ad_proc nr_authenticated {} {
     @return number of authenticated users (in time window)
@@ -991,7 +1009,11 @@ if {"async-cmd" ni [ns_job queues]} {
     # Separate "pa" data into authenticated and not-authenticated, where
     # we use the authenticated data as a reverse lookup dict later.
     #
+    set inactive [:inactive_retirements]
     foreach {k v} [array get :pa] {
+      if {$inactive ne {} && [dict exists $inactive $k]} {
+        continue
+      }
       if {[::xo::is_ip $k]} {
         lappend ipDict $k $v
       } else {
@@ -1017,6 +1039,7 @@ if {"async-cmd" ni [ns_job queues]} {
   Users ad_proc user_is_active {uid} {
     @return boolean value whether user is active
   } {
+    :settle_retired_user $uid
     info exists :pa($uid)
   }
 
@@ -1024,6 +1047,7 @@ if {"async-cmd" ni [ns_job queues]} {
     @param uid request key
     @return Number of hits by this user (in time window)
   } {
+    :settle_retired_user $uid
     if {[info exists :hits($uid)]} {
       return [set :hits($uid)]
     } else {
@@ -1034,6 +1058,7 @@ if {"async-cmd" ni [ns_job queues]} {
     @param uid request key
     @return last peer address of the specified users
   } {
+    :settle_retired_user $uid
     if {[info exists :pa($uid)]} {
       return [set :pa($uid)]
     } else {
@@ -1043,6 +1068,7 @@ if {"async-cmd" ni [ns_job queues]} {
   # Keep the timestamp shards outside Users so that a hot reload can
   # recreate the class without copying the large last-seen table.
   namespace eval ::throttle_mod::timestamps {}
+  array set ::throttle_mod::minute_retirements {}
 
   Users proc last_click {uid} {
     upvar #0 ::throttle_mod::timestamps::shard[expr {[zlib crc32 $uid] & 255}] entries
@@ -1084,6 +1110,7 @@ if {"async-cmd" ni [ns_job queues]} {
   }
 
   Users proc last_requests {uid} {
+    :settle_retired_user $uid
     set urls {}
     if {[info exists :pa($uid)]} {
       foreach i [Users info instances] {
@@ -1139,7 +1166,7 @@ if {"async-cmd" ni [ns_job queues]} {
       if {${:last_mkey} ne ""} {:purge_access_stats}
       # create or recreate the container object for that minute
       if {[nsf::is object $obj]} {
-        $obj destroy
+        :retire_minute $obj $now
       }
       Users create $obj -point_in_time $now
       set :last_mkey $mkey
@@ -1154,18 +1181,132 @@ if {"async-cmd" ni [ns_job queues]} {
     if { [info commands [self]::users::${:last_mkey}] ne ""
          && $time - [[self]::users::${:last_mkey} point_in_time] > $secs
        } {
-      # no requests for a while; delete all objects under [self]::users::
-      Object create [self]::users
-    } else {
-      # delete selectively
+      # No requests for a while. All existing minutes have expired.
       foreach element [[self]::users info children] {
-        if { [$element point_in_time] < $time - $secs } {$element destroy}
+        :retire_minute $element $time
+      }
+    } else {
+      foreach element [[self]::users info children] {
+        if {[$element point_in_time] < $time - $secs} {
+          :retire_minute $element $time
+        }
       }
     }
   }
 
+  Users proc retire_minute {obj now} {
+    # Release the expired minute's URL and community data immediately.
+    # Retain only the hit counts needed to settle its references.
+    if {[$obj exists active]} {
+      set id [incr :retirement_serial]
+      set ::throttle_mod::minute_retirements($id) [$obj set active]
+      set :retirement_at($id) $now
+      lappend :retirement_queue $id
+      if {![info exists :retirement_timer]} {
+        set :retirement_timer [after 1 {::Users retirement_slice}]
+      }
+    }
+    $obj unset -nocomplain active
+    $obj destroy
+  }
+
+  Users proc settle_retired_user {key} {
+    upvar #0 ::throttle_mod::minute_retirements pending
+    foreach id ${:retirement_queue} {
+      if {[dict exists $pending($id) $key]} {
+        set hits [dict get $pending($id) $key]
+        dict unset pending($id) $key
+        :decrRefCount $key $hits [set :retirement_at($id)]
+      }
+    }
+  }
+
+  Users proc pending_retired_hits {key} {
+    upvar #0 ::throttle_mod::minute_retirements pending
+    set total 0
+    foreach id ${:retirement_queue} {
+      if {[dict exists $pending($id) $key]} {
+        incr total [dict get $pending($id) $key]
+      }
+    }
+    return $total
+  }
+
+  Users proc inactive_retirements {} {
+    # Account for expired references even when an aggregate is read between
+    # slices. Peers with no refcount follow decrRefCount's logout behavior.
+    upvar #0 ::throttle_mod::minute_retirements pending
+    set inactive {}
+    set counts {}
+    foreach id ${:retirement_queue} {
+      dict for {key hits} $pending($id) {
+        if {[info exists :pa($key)] && [info exists :refcount($key)]} {
+          dict incr counts $key
+          if {[dict get $counts $key] >= [set :refcount($key)]} {
+            dict set inactive $key 1
+          }
+        }
+      }
+    }
+    return $inactive
+  }
+
+  Users proc retirement_slice {} {
+    unset :retirement_timer
+    upvar #0 ::throttle_mod::minute_retirements pending
+    set start [clock clicks -microseconds]
+    set id [lindex ${:retirement_queue} 0]
+    set when [set :retirement_at($id)]
+    set keys {}
+    dict for {key hits} $pending($id) {
+      lappend keys $key
+      if {[llength $keys] == 64} {break}
+    }
+    set processed 0
+    try {
+      foreach key $keys {
+        set hits [dict get $pending($id) $key]
+        dict unset pending($id) $key
+        incr processed
+        :decrRefCount $key $hits $when
+        if {[clock clicks -microseconds] - $start >= 2000} {break}
+      }
+    } finally {
+      if {[dict size $pending($id)] == 0} {
+        unset pending($id) :retirement_at($id)
+        set :retirement_queue [lrange ${:retirement_queue} 1 end]
+      }
+      if {${:retirement_queue} ne {}} {
+        set :retirement_timer [after 1 {::Users retirement_slice}]
+      }
+      if {$processed > 0} {
+        lappend ::throttle_mod::timing_retirement $processed \
+            [expr {[clock clicks -microseconds] - $start}] 0
+      }
+    }
+  }
+
+  Users proc finish_retirements {} {
+    # Snapshot, reload and shutdown need fully settled accounting.
+    if {[info exists :retirement_timer]} {
+      after cancel ${:retirement_timer}
+      unset :retirement_timer
+    }
+    upvar #0 ::throttle_mod::minute_retirements pending
+    foreach id ${:retirement_queue} {
+      set when [set :retirement_at($id)]
+      dict for {key hits} $pending($id) {
+        :decrRefCount $key $hits $when
+      }
+      unset pending($id) :retirement_at($id)
+    }
+    set :retirement_queue {}
+  }
+
   Users proc community_access {requester pa community_id} {
-    [:current_object] community_access $requester $pa $community_id
+    set obj [:current_object]
+    :settle_retired_user $requester
+    $obj community_access $requester $pa $community_id
   }
 
   Users proc entered_community {key now community_id data reason} {
@@ -1326,6 +1467,14 @@ if {"async-cmd" ni [ns_job queues]} {
     #
     set class [self class]
 
+    # A busy peer can return before its expired minute is drained.
+    # Close its old activity before recording the new request.
+    if {[array size ::throttle_mod::minute_retirements] > 0} {
+      $class settle_retired_user $key
+      if {$key ne $pa} {
+        $class settle_retired_user $pa
+      }
+    }
     if {$key ne $pa} {
       :check_pa_change $key $pa $url
     }
@@ -1334,8 +1483,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # Increase the number of requests that were issued from the user
     # in the current minute.
     #
-    set counter :active($key)
-    if {[incr $counter] == 1} {
+    if {[dict get [dict incr :active $key] $key] == 1} {
       #
       # On the first occurrence in the current minute, increment the
       # global reference count
@@ -1423,22 +1571,20 @@ if {"async-cmd" ni [ns_job queues]} {
     if {[Users exists last_mkey] && [Users set last_mkey] eq [self]} {
       Users set last_mkey ""
     }
-    set activeKeys [array names :active]
-    foreach key $activeKeys {
-      if {[::xo::is_ip $key]} {
-        set pa $key
-      } else {
-        set pa [expr {[$class exists pa($key)] ? [$class set pa($key)] : "unknown"}]
+    set retired 0
+    if {[info exists :active]} {
+      set now [clock seconds]
+      set retired [dict size ${:active}]
+      dict for {key hits} ${:active} {
+        $class decrRefCount $key $hits $now
       }
-      #ns_log notice "=== [self] destroy: $class exists pa($key) ?[$class exists pa($key)] => '$pa'"
-      $class decrRefCount $key $pa [set :active($key)]
     }
     try {
       next
     } finally {
       if {$retirementStarted ne ""} {
-        lappend ::throttle_mod::timing_retirement [llength $activeKeys] \
-            [expr {[clock clicks -microseconds] - $retirementStarted}]
+        lappend ::throttle_mod::timing_retirement $retired \
+            [expr {[clock clicks -microseconds] - $retirementStarted}] 1
       }
     }
   }
@@ -1472,7 +1618,7 @@ if {"async-cmd" ni [ns_job queues]} {
     set :pa($key) $pa
   }
 
-  Users proc decrRefCount {key pa hitcount} {
+  Users proc decrRefCount {key hitcount now} {
     #ns_log notice "=== decrRefCount $key $hitcount"
     if {[info exists :refcount($key)]} {
       set x [incr :refcount($key) -1]
@@ -1482,14 +1628,16 @@ if {"async-cmd" ni [ns_job queues]} {
         # The user fell out of the per-minute objects due to
         # inactivity.
         #
+        set isIp [::xo::is_ip $key]
+        set pa [expr {$isIp ? $key : [info exists :pa($key)] ? [set :pa($key)] : "unknown"}]
         set var :user_in_community($key)
         if {[info exists $var]} {
           set data [set $var]
-          Users left_community $key $pa [clock seconds] [dict get $data community_id] $data inactive
-          Users left_system $key $pa [clock seconds] $data inactive
+          Users left_community $key $pa $now [dict get $data community_id] $data inactive
+          Users left_system $key $pa $now $data inactive
         } else {
-          Users left_system $key $pa [clock seconds] {} inactive
-          if {![::xo::is_ip $key]} {
+          Users left_system $key $pa $now {} inactive
+          if {!$isIp} {
             #
             # It is ok, when the user has only accessed blackisted
             # content, but when the user was logged in, this should
@@ -1512,6 +1660,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # called when a community is being deleted, so that we stop its
     # tracking.
     #
+    :finish_retirements
     foreach {key data} [array get :user_in_community] {
       if {[dict get $data community_id] == $community_id} {
         unset -nocomplain :user_in_community($key)
@@ -1616,6 +1765,7 @@ if {"async-cmd" ni [ns_job queues]} {
     #
 
     #ns_log notice "=== time_window_cleanup"
+    :finish_retirements
     set now [clock seconds]
     set maxdiff [expr {[throttler timeWindow] * 60}]
 
@@ -1713,6 +1863,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
   dump proc collect {} {
+    Users finish_retirements
     set cmds {}
     #
     # Dump most variables of the object ::Users
@@ -1723,7 +1874,7 @@ if {"async-cmd" ni [ns_job queues]} {
       # No need to preserve "last_mkey" (just for internal purposes)
       # and "hits" (might be large).
       #
-      if {$var in {last_mkey hits}} {
+      if {$var in {last_mkey hits retirement_queue retirement_serial retirement_at retirement_timer}} {
         continue
       }
 
@@ -1943,6 +2094,7 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   ::xotcl::Object setExitHandler {
     ns_log notice "::throttle: shutting down"
+    Users finish_retirements
     dump write -sync true
     #
     # Delete all users objects, that will flush all activity data to
@@ -2002,12 +2154,14 @@ if {"async-cmd" ni [ns_job queues]} {
         duration_us $durationUs code [lindex $args 0]]
     if {$timing_retirement ne ""} {
       set retiredKeys 0
+      set retiredObjects 0
       set retirementUs 0
-      foreach {keys elapsedUs} $timing_retirement {
+      foreach {keys elapsedUs objects} $timing_retirement {
         incr retiredKeys $keys
+        incr retiredObjects $objects
         incr retirementUs $elapsedUs
       }
-      lappend fields retirement_us $retirementUs retired_objects [expr {[llength $timing_retirement] / 2}] \
+      lappend fields retirement_us $retirementUs retired_objects $retiredObjects \
           retired_keys $retiredKeys
     }
     ns_log notice "request-monitor: slow throttle worker $fields"
