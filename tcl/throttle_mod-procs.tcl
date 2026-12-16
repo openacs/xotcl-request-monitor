@@ -1977,16 +1977,7 @@ if {"async-cmd" ni [ns_job queues]} {
 
     set finished [clock clicks -microseconds]
     set durationUs [expr {$finished - $timing_started}]
-    if {$durationUs < 100000 && $timing_retirement eq ""} {
-      return
-    }
-    set retiredKeys 0
-    set retirementUs 0
-    foreach {keys elapsedUs} $timing_retirement {
-      incr retiredKeys $keys
-      incr retirementUs $elapsedUs
-    }
-    if {$durationUs < 100000 && $retirementUs < 10000} {
+    if {$durationUs < 5000} {
       return
     }
     set now [clock microseconds]
@@ -2009,7 +2000,13 @@ if {"async-cmd" ni [ns_job queues]} {
     set fields [list \
         operation $operation started_at_us [expr {$now - $durationUs}] \
         duration_us $durationUs code [lindex $args 0]]
-    if {[llength $timing_retirement] > 0} {
+    if {$timing_retirement ne ""} {
+      set retiredKeys 0
+      set retirementUs 0
+      foreach {keys elapsedUs} $timing_retirement {
+        incr retiredKeys $keys
+        incr retirementUs $elapsedUs
+      }
       lappend fields retirement_us $retirementUs retired_objects [expr {[llength $timing_retirement] / 2}] \
           retired_keys $retiredKeys
     }
