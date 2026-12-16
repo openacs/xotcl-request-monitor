@@ -1415,11 +1415,16 @@ if {"async-cmd" ni [ns_job queues]} {
 
   Users instproc destroy {} {
     set class [self class]
+    set retirementStarted ""
+    if {[info exists ::throttle_mod::timing_depth] && $::throttle_mod::timing_depth > 0} {
+      set retirementStarted [clock clicks -microseconds]
+    }
     #ns_log notice "=== [self] destroy [array names :active]"
     if {[Users exists last_mkey] && [Users set last_mkey] eq [self]} {
       Users set last_mkey ""
     }
-    foreach key [array names :active] {
+    set activeKeys [array names :active]
+    foreach key $activeKeys {
       if {[::xo::is_ip $key]} {
         set pa $key
       } else {
@@ -1428,7 +1433,14 @@ if {"async-cmd" ni [ns_job queues]} {
       #ns_log notice "=== [self] destroy: $class exists pa($key) ?[$class exists pa($key)] => '$pa'"
       $class decrRefCount $key $pa [set :active($key)]
     }
-    next
+    try {
+      next
+    } finally {
+      if {$retirementStarted ne ""} {
+        lappend ::throttle_mod::timing_retirement [llength $activeKeys] \
+            [expr {[clock clicks -microseconds] - $retirementStarted}]
+      }
+    }
   }
   Users proc expSmooth {ts key} {
     set mins [expr {$ts/60}]
@@ -1943,17 +1955,19 @@ if {"async-cmd" ni [ns_job queues]} {
 
   # These execution traces run in the throttle worker. They see the
   # object calls made by both synchronous sends and the monitor's timers.
-  # Only the outermost traced call is logged, so nested calls do not
-  # count the same time twice or exhaust the diagnostic budget.
+  # Accumulate minute-object retirements in the outermost call so that
+  # a purge of several objects produces one diagnostic.
   proc ::throttle_mod::worker_timing {target isObject command args} {
     variable timing_depth
     variable timing_started
+    variable timing_retirement
     variable timing_window
     variable timing_count
 
     if {[lindex $args end] eq "enter"} {
       if {[incr timing_depth] == 1} {
         set timing_started [clock clicks -microseconds]
+        set timing_retirement {}
       }
       return
     }
@@ -1963,7 +1977,16 @@ if {"async-cmd" ni [ns_job queues]} {
 
     set finished [clock clicks -microseconds]
     set durationUs [expr {$finished - $timing_started}]
-    if {$durationUs < 100000} {
+    if {$durationUs < 100000 && $timing_retirement eq ""} {
+      return
+    }
+    set retiredKeys 0
+    set retirementUs 0
+    foreach {keys elapsedUs} $timing_retirement {
+      incr retiredKeys $keys
+      incr retirementUs $elapsedUs
+    }
+    if {$durationUs < 100000 && $retirementUs < 10000} {
       return
     }
     set now [clock microseconds]
@@ -1983,9 +2006,14 @@ if {"async-cmd" ni [ns_job queues]} {
         && [regexp {^[[:alnum:]_:-]{1,48}$} $method]} {
       lappend operation $method
     }
-    ns_log notice "request-monitor: slow throttle worker [list \
+    set fields [list \
         operation $operation started_at_us [expr {$now - $durationUs}] \
-        duration_us $durationUs code [lindex $args 0]]"
+        duration_us $durationUs code [lindex $args 0]]
+    if {[llength $timing_retirement] > 0} {
+      lappend fields retirement_us $retirementUs retired_objects [expr {[llength $timing_retirement] / 2}] \
+          retired_keys $retiredKeys
+    }
+    ns_log notice "request-monitor: slow throttle worker $fields"
   }
 
   set ::throttle_mod::timing_depth 0
@@ -2292,8 +2320,10 @@ throttle proc trace args {
   set returned [clock clicks -microseconds]
   unset :context_initialized
 
+  set roundTripUs [expr {$returned - $submitted}]
   set traceUs [expr {$returned - $entered}]
-  if {$traceUs >= 100000 && $contextDone >= $entered && $submitted >= $contextDone
+  if {($roundTripUs >= 10000 || $traceUs >= 100000)
+      && $contextDone >= $entered && $submitted >= $contextDone
       && $returned >= $submitted} {
     # Share one budget across connection workers. Only slow calls touch
     # the shared counters, and each new bucket removes stale entries.
@@ -2308,12 +2338,12 @@ throttle proc trace args {
       }
     }
     if {$count <= 16} {
-      set roundTripUs [expr {$returned - $submitted}]
-      set operation [expr {$roundTripUs >= 100000 ? "add_url_stat" : "throttle trace"}]
+      set operation [expr {$roundTripUs >= 10000 ? "add_url_stat" : "throttle trace"}]
+      set submittedAt [expr {[clock microseconds] - ([clock clicks -microseconds] - $submitted)}]
       set fields [list pool [expr {$pool eq "" ? "default" : $pool}] \
                       context_us [expr {$contextDone - $entered}] \
                       prepare_us [expr {$submitted - $contextDone}] \
-                      total_us $roundTripUs trace_us $traceUs]
+                      total_us $roundTripUs trace_us $traceUs submitted_at_us $submittedAt]
       lassign $timing started finished
       if {$started ne "" && $started >= $submitted && $finished >= $started && $returned >= $finished} {
         lappend fields wait_us [expr {$started - $submitted}] \
