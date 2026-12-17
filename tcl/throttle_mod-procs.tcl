@@ -695,24 +695,36 @@ if {"async-cmd" ni [ns_job queues]} {
   # A simple counter class, which is able to aggregate values in some
   # higher level counters (report_to) and to keep statistics in form
   # of a trend and max values)
-  # This class holds the counted statistics so they do not have to be computed
-  # all the time from the list of requests.
-  #
-  # The statistics holding objects are instances of this class and initialized and called after
-  # the timeoutMS
-  #
-  # @param report Report type of the instance. This could e.g. be hours and minutes
-  # @param timeoutMS How often are the statistics for this report computed
-  # @param stats stats keeps nr_stats_elements highest values with timestamp.
-  # These hold a list of lists of the actual stats in the form {time value}.
-  # Time is given like "Thu Sep 13 09:17:30 CEST 2007".
-  # This is used for displaying the maximum values
-  # @param trend  trend keeps nr_trend_elements most recent values. This is used for displaying the graphics
-  # @param c counter
-  # @param logging If set to 1 the instance current value is logged to the counter.log file
-  # @param nr_trend_elements Number of data points that are used for the trend calculation. The default of 48 translates into "48 minutes" for the Views per minute or 48 hours for the views per hour.
-  # @param nr_stats_elements Number of data points for the stats values. The default of 5 will give you the highest datapoints over the whole period.
-  ::nx::Class create Counter -superclass ::throttle_mod::State {
+  # Retain these class definitions for API Browser source and doc refreshes.
+  set createDocumentedClass {{class definition} {
+    set keepcmds [::nsf::configure keepcmds]
+    ::nsf::configure keepcmds 1
+    try {
+      ::nx::Class create $class -superclass ::throttle_mod::State $definition
+    } finally {
+      ::nsf::configure keepcmds $keepcmds
+    }
+  }}
+
+  ::apply $createDocumentedClass ::Counter {
+    # This class holds the counted statistics so they do not have to be computed
+    # all the time from the list of requests.
+    #
+    # The statistics holding objects are instances of this class and initialized and called after
+    # the timeoutMS
+    #
+    # @param report Report type of the instance. This could e.g. be hours and minutes
+    # @param timeoutMS How often are the statistics for this report computed
+    # @param stats stats keeps nr_stats_elements highest values with timestamp.
+    # These hold a list of lists of the actual stats in the form {time value}.
+    # Time is given like "Thu Sep 13 09:17:30 CEST 2007".
+    # This is used for displaying the maximum values
+    # @param trend  trend keeps nr_trend_elements most recent values. This is used for displaying the graphics
+    # @param c counter
+    # @param logging If set to 1 the instance current value is logged to the counter.log file
+    # @param nr_trend_elements Number of data points that are used for the trend calculation. The default of 48 translates into "48 minutes" for the Views per minute or 48 hours for the views per hour.
+    # @param nr_stats_elements Number of data points for the stats values. The default of 5 will give you the highest datapoints over the whole period.
+
     :property report
     :property timeoutMs
     :property {stats ""}
@@ -724,10 +736,10 @@ if {"async-cmd" ni [ns_job queues]} {
     :property nr_stats_elements
   }
 
-  # A helper function to set in all (direct or indirect) instances
-  # an instance variable to the same value. This is used here
-  # in combination with changing parameters
   Counter public object method set_in_all_instances {var value} {
+    # A helper function to set in all (direct or indirect) instances
+    # an instance variable to the same value. This is used here
+    # in combination with changing parameters
     foreach object [:info instances -closure] {
       $object set $var $value
     }
@@ -979,20 +991,22 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   # Class for the user tracking
 
-  # This class is responsible for the user tracking and is defined only
-  # in a separate Tcl thread named <code>throttle</code>.
-  # For each minute within the specified <code>time-window</code> an instance
-  # of this class exists keeping various statistics.
-  # When a minute ends the instance dropping out of the
-  # time window is destroyed. The procs of this class can be
-  # used to obtain various kinds of information.
-  #
-  # @author Gustaf Neumann
-  # @cvs-id $Id$
-  ::nx::Class create Users -superclass ::throttle_mod::State {
+  ::apply $createDocumentedClass ::Users {
+    # This class is responsible for the user tracking and is defined only
+    # in a separate Tcl thread named <code>throttle</code>.
+    # For each minute within the specified <code>time-window</code> an instance
+    # of this class exists keeping various statistics.
+    # When a minute ends the instance dropping out of the
+    # time window is destroyed. The procs of this class can be
+    # used to obtain various kinds of information.
+    #
+    # @author Gustaf Neumann
+    # @cvs-id $Id$
+
     :property point_in_time
     :public method point_in_time {} {return ${:point_in_time}}
   }
+  unset createDocumentedClass
   Users object mixins set ::throttle_mod::State
 
   #
@@ -1005,26 +1019,25 @@ if {"async-cmd" ni [ns_job queues]} {
   Users set retirement_queue {}
   Users set retirement_serial 0
 
-  #
-  # Return a list of lists containing information about current
-  # users. If the switch 'full' is used this list contains these users
-  # who have used the server within the monitoring time window (per
-  # default: 10 minutes). Otherwise, just a list of requesters
-  # (user_ids or peer addresses for unauthenticated requests) is
-  # returned.
-  #
-  # If "-full" is used for each requester the last peer address, the
-  # last timestamp, the number of hits, a list of values for the
-  # activity calculations and the number of ip-switches the user is
-  # returned.
-  #
-  # The activity calculations are performed on base of an exponential
-  # smoothing algorithm which is calculated through an aggregated
-  # value, a timestamp (in minutes) and the number of hits in the
-  # monitored time window.
-  #
-  # @return list with detailed user info
   Users public object method active {-full:switch}  {
+    # Return a list of lists containing information about current
+    # users. If the switch 'full' is used this list contains these users
+    # who have used the server within the monitoring time window (per
+    # default: 10 minutes). Otherwise, just a list of requesters
+    # (user_ids or peer addresses for unauthenticated requests) is
+    # returned.
+    #
+    # If "-full" is used for each requester the last peer address, the
+    # last timestamp, the number of hits, a list of values for the
+    # activity calculations and the number of ip-switches the user is
+    # returned.
+    #
+    # The activity calculations are performed on base of an exponential
+    # smoothing algorithm which is calculated through an aggregated
+    # value, a timestamp (in minutes) and the number of hits in the
+    # monitored time window.
+    #
+    # @return list with detailed user info
     set inactive [:inactive_retirements]
     set result {}
     set retiring [expr {[array size ::throttle_mod::minute_retirements] > 0}]
@@ -1051,12 +1064,12 @@ if {"async-cmd" ni [ns_job queues]} {
   Users public object method unknown { obj args } {
     :log "unknown called with $obj $args"
   }
-  # @return number of active users (in time window)
   Users public object method nr_active {} {
+    # @return number of active users (in time window)
     return [expr {${:peer_count} - [dict size [:inactive_retirements]]}]
   }
-  # @return number of authenticated users (in time window)
   Users public object method nr_authenticated {} {
+    # @return number of authenticated users (in time window)
     return [lindex [:nr_users_time_window] 1]
   }
 
@@ -1070,8 +1083,8 @@ if {"async-cmd" ni [ns_job queues]} {
   #   return [list $ip $auth]
   # }
 
-  # @return number of different IP addresses and authenticated users (in time window)
   Users public object method nr_users_time_window {} {
+    # @return number of different IP addresses and authenticated users (in time window)
     set ip 0; set auth 0; set reverseAuthDict {}; set ipDict {}
     #
     # Build the authenticated peer lookup used to avoid counting the
@@ -1111,13 +1124,10 @@ if {"async-cmd" ni [ns_job queues]} {
     :settle_retired_user $uid
     return [expr {[lindex [:user_record $uid] 0] ne ""}]
   }
-  # The API Browser looks up the scoped index before it refreshes NX docs.
-  ::xo::api update_method_doc [::xo::api scope] ::Users "" user_is_active \
-      [::xo::api get_doc_block [::xo::api get_method_body "" ::Users "" user_is_active]]
 
-  # @param uid request key
-  # @return Number of hits by this user (in time window)
   Users public object method hits {uid} {
+    # @param uid request key
+    # @return Number of hits by this user (in time window)
     :settle_retired_user $uid
     if {[info exists :hits($uid)]} {
       return [set :hits($uid)]
@@ -1125,9 +1135,9 @@ if {"async-cmd" ni [ns_job queues]} {
       return 0
     }
   }
-  # @param uid request key
-  # @return last peer address of the specified users
   Users public object method last_pa {uid} {
+    # @param uid request key
+    # @return last peer address of the specified users
     :settle_retired_user $uid
     return [lindex [:user_record $uid] 0]
   }
@@ -2318,6 +2328,12 @@ if {"async-cmd" ni [ns_job queues]} {
     lappend ::throttle_mod::timed_commands $command $isObject
   }
   unset command isObject
+
+  # Publish the scoped class and method entries once per initialization.
+  set scope [::xo::api scope]
+  ::xo::api update_object_doc $scope ::Counter ""
+  ::xo::api update_object_doc $scope ::Users ""
+  unset scope
 
   set throttleInitDone [clock clicks -microseconds]
   ns_log notice "request-monitor: throttle initialization [list \
