@@ -741,6 +741,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # A helper function to set in all (direct or indirect) instances
     # an instance variable to the same value. This is used here
     # in combination with changing parameters
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
     foreach object [:info instances -closure] {
       $object set $var $value
     }
@@ -1041,6 +1042,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # monitored time window.
     #
     # @return list with detailed user info
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
     set inactive [:inactive_retirements]
     set result {}
     set retiring [expr {[array size ::throttle_mod::minute_retirements] > 0}]
@@ -1069,10 +1071,12 @@ if {"async-cmd" ni [ns_job queues]} {
   }
   Users public object method nr_active {} {
     # @return number of active users (in time window)
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
     return [expr {${:peer_count} - [dict size [:inactive_retirements]]}]
   }
   Users public object method nr_authenticated {} {
     # @return number of authenticated users (in time window)
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
     return [lindex [:nr_users_time_window] 1]
   }
 
@@ -1088,6 +1092,7 @@ if {"async-cmd" ni [ns_job queues]} {
 
   Users public object method nr_users_time_window {} {
     # @return number of different IP addresses and authenticated users (in time window)
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
     set ip 0; set auth 0; set reverseAuthDict {}; set ipDict {}
     #
     # Build the authenticated peer lookup used to avoid counting the
@@ -1131,6 +1136,7 @@ if {"async-cmd" ni [ns_job queues]} {
   Users public object method hits {uid} {
     # @param uid request key
     # @return Number of hits by this user (in time window)
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
     :settle_retired_user $uid
     if {[info exists :hits($uid)]} {
       return [set :hits($uid)]
@@ -1141,6 +1147,7 @@ if {"async-cmd" ni [ns_job queues]} {
   Users public object method last_pa {uid} {
     # @param uid request key
     # @return last peer address of the specified users
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
     :settle_retired_user $uid
     return [lindex [:user_record $uid] 0]
   }
