@@ -1129,6 +1129,7 @@ if {"async-cmd" ni [ns_job queues]} {
   Users public object method user_is_active {uid} {
     # @param uid Request key
     # @return Boolean indicating whether the user is active.
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
     :settle_retired_user $uid
     return [expr {[lindex [:user_record $uid] 0] ne ""}]
   }
