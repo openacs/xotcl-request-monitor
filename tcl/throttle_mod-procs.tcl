@@ -12,6 +12,7 @@ if {"async-cmd" ni [ns_job queues]} {
 }
 
 ::xotcl::THREAD create throttle {
+  package require nx
   set throttleInitStart [clock clicks -microseconds]
   set throttleInitMode [expr {[::nsf::is class ::Users] ? "reload" : "startup"}]
 
@@ -52,7 +53,11 @@ if {"async-cmd" ni [ns_job queues]} {
   # and their timers, so retain statistics rather than timer handles or
   # configuration parameters.
   if {$throttleInitMode eq "reload"} {
-    set savedUsers [dump collect]
+    if {[::Users exists peer_count]} {
+      set savedUsers [dump collect -live true]
+    } else {
+      set savedUsers [dump collect]
+    }
     set savedCounters {}
     set savedUrlEpoch [UrlCounter set seconds]
     foreach counter [Counter info instances -closure] {
@@ -69,7 +74,43 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     unset -nocomplain counter var
   }
+  # Destroy the old worker objects after collecting their state. The first
+  # reload can encounter XOTcl instances, whose destructors must run while
+  # their own classes and dependencies are still intact.
+  if {$throttleInitMode eq "reload"} {
+    foreach class {::Value ::Counter ::Throttle ::ThrottleStat ::AsyncLogFile ::package_parameter} {
+      foreach obj [$class info instances -closure] {
+        $obj destroy
+      }
+    }
+    foreach obj {
+      ::dump ::UrlCounter ::AvgCounter ::MaxCounter ::Counter ::Value ::Users
+      ::Throttle ::ThrottleStat ::ThrottleTrace ::BanUser
+      ::TraceLongCalls ::AsyncLogFile ::package_parameter ::throttle_mod::State
+    } {
+      if {[::nsf::is object $obj]} {
+        $obj destroy
+      }
+    }
+    unset -nocomplain obj class
+  }
   set throttleSnapshotDone [clock clicks -microseconds]
+
+  namespace eval ::throttle_mod {}
+  ::nx::Class create ::throttle_mod::State {
+    # These commands are also used by existing dump files and the controller.
+    :public alias set -frame object ::set
+    :public alias unset -frame object ::unset
+    :public alias array -frame object ::array
+    :public alias incr -frame object ::incr
+    :public alias append -frame object ::append
+    :public method exists {name} {
+      info exists :$name
+    }
+    :public method log args {
+      ns_log notice "[current object]: [join $args]"
+    }
+  }
 
   #
   # Never block the following provided Sec-Fetch-Dest values.
@@ -97,35 +138,37 @@ if {"async-cmd" ni [ns_job queues]} {
   # interface to package parameters. Eventually, this will move in a
   # more general way into xotcl-core.
   #
-  Class create package_parameter \
-      -parameter {{default ""} value name} \
-      -instproc defaultmethod {} {return ${:value}} \
-      -instproc update {value} {set :value $value} \
-      -instproc init {} {
-        set :name [namespace tail [self]]
-        set :value [parameter::get_from_package_key \
-                        -package_key "xotcl-request-monitor" \
-                        -parameter ${:name} \
-                        -default ${:default}]
-      }
+  ::nx::Class create package_parameter -superclass ::throttle_mod::State {
+    :property {default ""}
+    :public method defaultmethod {} {return ${:value}}
+    :public method update {value} {set :value $value}
+    :method init {} {
+      set name [namespace tail [current object]]
+      set :value [parameter::get_from_package_key \
+                      -package_key xotcl-request-monitor \
+                      -parameter $name \
+                      -default ${:default}]
+      next
+    }
+  }
 
   set defaultLogDir [file dirname [file rootname [ns_config ns/parameters ServerLog]]]
   if {$defaultLogDir eq "."} {
     set defaultLogDir [ns_config ns/parameters logdir]
   }
-  package_parameter log-dir \
+  package_parameter create log-dir \
       -default $defaultLogDir
 
-  package_parameter do_double_click_prevention -default on
-  package_parameter do_slowdown_overactive     -default off
-  package_parameter do_throttle                -default on
-  package_parameter do_track_activity          -default off
-  package_parameter max-stats-elements         -default 5
-  package_parameter max-url-stats              -default 500
-  package_parameter monitor_urls               -default "/ /register/ /dotlrn/"
-  package_parameter time-window                -default 10
-  package_parameter trend-elements             -default 48
-  package_parameter map-slow-pool-duration     -default [expr {[ns_baseunit -time 12h]*1000}]
+  package_parameter create do_double_click_prevention -default on
+  package_parameter create do_slowdown_overactive     -default off
+  package_parameter create do_throttle                -default on
+  package_parameter create do_track_activity          -default off
+  package_parameter create max-stats-elements         -default 5
+  package_parameter create max-url-stats              -default 500
+  package_parameter create monitor_urls               -default "/ /register/ /dotlrn/"
+  package_parameter create time-window                -default 10
+  package_parameter create trend-elements             -default 48
+  package_parameter create map-slow-pool-duration     -default [expr {[ns_baseunit -time 12h]*1000}]
 
   #
   # When updates happen on
@@ -134,23 +177,23 @@ if {"async-cmd" ni [ns_job queues]} {
   # Propagate changes of values to all instances of
   # counters.
   #
-  max-stats-elements proc update {value} {
+  max-stats-elements public object method update {value} {
     next
     Counter set_in_all_instances nr_stats_elements $value
   }
-  trend-elements proc update {value} {
+  trend-elements public object method update {value} {
     next
     Counter set_in_all_instances nr_trend_elements $value
   }
-  do_throttle proc update {value} {
+  do_throttle public object method update {value} {
     next
     throttler set do_throttle $value
   }
-  do_double_click_prevention proc update {value} {
+  do_double_click_prevention public object method update {value} {
     next
     throttler set do_double_click_prevention $value
   }
-  monitor_urls proc update {value} {
+  monitor_urls public object method update {value} {
     next
     set ::monitor_urls $value
   }
@@ -162,12 +205,15 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   # Create AsyncLogFile class
   #
-  Class create AsyncLogFile -parameter {filename {mode a}}
+  ::nx::Class create AsyncLogFile -superclass ::throttle_mod::State {
+    :property filename
+    :property {mode a}
+  }
 
-  AsyncLogFile instproc init {} {
+  AsyncLogFile public method init {} {
     try {
       if {![info exists :filename]} {
-        set :filename $::logdir/[namespace tail [self]]
+        set :filename $::logdir/[namespace tail [current object]]
       }
       :open
     } on error {errorMsg} {
@@ -181,7 +227,7 @@ if {"async-cmd" ni [ns_job queues]} {
     #
     ns_log notice "... AsyncLogFile uses NaviServer ns_asynclogfile"
 
-    AsyncLogFile instproc open {} {
+    AsyncLogFile public method open {} {
       #
       # The open "append" mode is the default mode, we use nothing
       # else here.
@@ -189,12 +235,12 @@ if {"async-cmd" ni [ns_job queues]} {
       set :handle [ns_asynclogfile open ${:filename}]
     }
 
-    AsyncLogFile instproc write {{-sanitize 0} msg} {
+    AsyncLogFile public method write {{-sanitize 0} msg} {
       ns_asynclogfile write -sanitize $sanitize ${:handle} $msg\n
     }
 
-    AsyncLogFile instproc destroy {} {
-      ns_asynclogfile close ${:handle}
+    AsyncLogFile public method destroy {} {
+      if {[info exists :handle]} {ns_asynclogfile close ${:handle}}
       next
     }
 
@@ -205,17 +251,17 @@ if {"async-cmd" ni [ns_job queues]} {
     #
     ns_log notice "... AsyncLogFile uses bgdelivery"
 
-    AsyncLogFile instproc open {} {
+    AsyncLogFile public method open {} {
       set :handle [bgdelivery do AsyncDiskWriter new -autoflush true]
       bgdelivery do ${:handle} open -filename ${:filename} -mode ${:mode}
     }
 
-    AsyncLogFile instproc write {{-sanitize 0} msg} {
+    AsyncLogFile public method write {{-sanitize 0} msg} {
       bgdelivery do ${:handle} async_write $msg\n
     }
 
-    AsyncLogFile instproc destroy {} {
-      catch {bgdelivery do ${:handle} close}
+    AsyncLogFile public method destroy {} {
+      if {[info exists :handle]} {catch {bgdelivery do ${:handle} close}}
       next
     }
 
@@ -238,39 +284,60 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   # A class to keep simple statistics
   #
-  Class create ThrottleStat -parameter { type requester timestamp ip_address url }
+  ::nx::Class create ThrottleStat -superclass ::throttle_mod::State {
+    foreach field {type requester timestamp ip_address url} {
+      :property $field
+      :public method $field {} [format {return ${:%s}} $field]
+    }
+  }
 
   #
   # class for throtteling eager requesters or to block duplicate requests
   #
-  Class create Throttle -parameter {
-    {timeWindow 10}
-    {timeoutMs 2000}
-    {startThrottle 11}
-    {toMuch 10}
-    {alerts 0} {throttles 0} {rejects 0} {repeats 0}
+  ::nx::Class create Throttle -superclass ::throttle_mod::State {
+    :property {timeWindow 10}
+    :property {timeoutMs 2000}
+    :property {startThrottle 11}
+    :property {toMuch 10}
+    :property {alerts 0}
+    :property {throttles 0}
+    :property {rejects 0}
+    :property {repeats 0}
+
+    :public method timeWindow {{value:optional}} {
+      if {[info exists value]} {
+        set :timeWindow $value
+      }
+      return ${:timeWindow}
+    }
+    :public method destroy {} {
+      foreach {key timerData} [array get :active] {
+        after cancel [lindex $timerData 0]
+      }
+      next
+    }
   }
 
-  Throttle instproc init {} {
+  Throttle public method init {} {
     set :do_throttle [do_throttle]
     set :do_double_click_prevention [do_double_click_prevention]
-    Object create [self]::stats
-    Object create [self]::users
+    ::nx::Object create [current object]::stats
+    ::nx::Object create [current object]::users
     next
   }
 
-  Throttle instproc add_statistics { type requester ip_address url query } {
+  Throttle public method add_statistics { type requester ip_address url query } {
     #set furl [expr {$query ne "" ? "$url?$query" : $url}]
     incr :${type}s
     # :log "++++ add_statistics   -type $type -user_id $requester "
-    set entry [ThrottleStat new -childof [self]::stats \
+    set entry [ThrottleStat new -childof [current object]::stats \
                    -type $type -requester $requester \
                    -timestamp [clock seconds] \
                    -ip_address $ip_address -url $url]
   }
 
-  Throttle instproc url_statistics {{-flush 0}} {
-    set data [[self]::stats info children]
+  Throttle public method url_statistics {{-flush 0}} {
+    set data [[current object]::stats info children]
     if { [llength $data] == 0} {
       return $data
     } elseif {$flush} {
@@ -285,7 +352,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Throttle instproc call_statistics {} {
+  Throttle public method call_statistics {} {
     set l [list]
     foreach t {seconds minutes hours} {
       lappend l [list $t [$t set last] [$t set trend] [$t set stats]]
@@ -293,14 +360,14 @@ if {"async-cmd" ni [ns_job queues]} {
     return $l
   }
 
-  Throttle instproc register_access {requestKey pa url community_id is_embedded_request} {
+  Throttle public method register_access {requestKey pa url community_id is_embedded_request} {
     #ns_log notice "register_access $requestKey $pa $url "
     set obj [Users current_object]
     $obj addKey $requestKey $pa $url $community_id $is_embedded_request
     Users expSmooth [$obj point_in_time] $requestKey
   }
 
-  Throttle instproc running {} {
+  Throttle public method running {} {
     array get :running_url
   }
 
@@ -313,27 +380,27 @@ if {"async-cmd" ni [ns_job queues]} {
   set ::threads_datapoints 0 ;# make sure, we never divide by 0
 
   if {[ns_info name] eq "NaviServer"} {
-    Throttle instproc server_threads {} {ns_server threads}
+    Throttle public method server_threads {} {ns_server threads}
   } else {
-    Throttle instproc server_threads {} {
+    Throttle public method server_threads {} {
       # flatten the list
       return [concat {*}[ns_server threads]]
     }
   }
-  Throttle instproc update_threads_state {} {
+  Throttle public method update_threads_state {} {
     array set threadInfo [:server_threads]
     incr ::threads_busy [expr {$threadInfo(current) - $threadInfo(idle)}]
     incr ::threads_current $threadInfo(current)
     incr ::threads_datapoints
   }
 
-  Throttle instproc thread_avgs {} {
+  Throttle public method thread_avgs {} {
     return [list \
                 busy [format %.2f [expr {1.0 * $::threads_busy / $::threads_datapoints}]] \
                 current [format %.2f [expr {1.0 * $::threads_current / $::threads_datapoints}]]]
   }
 
-  Throttle instproc throttle_check {requestKey pa url conn_time content_type community_id {context ""}} {
+  Throttle public method throttle_check {requestKey pa url conn_time content_type community_id {context ""}} {
     #
     # Return: toMuch ms repeat
     #
@@ -448,7 +515,7 @@ if {"async-cmd" ni [ns_job queues]} {
       }
       incr cnt
       # establish a new timeout
-      set to [after ${:timeoutMs} [list [self] cancel $requestKey]]
+      set to [after ${:timeoutMs} [list [current object] cancel $requestKey]]
       set :active($requestKey) [list $to $cnt]
       if {$cnt <= ${:toMuch}} {
         set cnt 0
@@ -459,16 +526,16 @@ if {"async-cmd" ni [ns_job queues]} {
     return [list 0 0 0]
   }
 
-  Throttle instproc statistics {} {
+  Throttle public method statistics {} {
     return "<table>
-        <tr><td>Number of alerts:</td><td>[:alerts]</td></tr>
-        <tr><td>Number of throttles:</td><td>[:throttles]</td></tr>
-        <tr><td>Number of rejects:</td><td>[:rejects]</td></tr>
-        <tr><td>Number of repeats:</td><td>[:repeats]</td></tr>
+        <tr><td>Number of alerts:</td><td>${:alerts}</td></tr>
+        <tr><td>Number of throttles:</td><td>${:throttles}</td></tr>
+        <tr><td>Number of rejects:</td><td>${:rejects}</td></tr>
+        <tr><td>Number of repeats:</td><td>${:repeats}</td></tr>
         </table>\n"
   }
 
-  Throttle instproc cancel {requestKey} {
+  Throttle public method cancel {requestKey} {
     # cancel a timeout and clean up active request table for this key
     if {[info exists :active($requestKey)]} {
       after cancel [lindex [set :active($requestKey)] 0]
@@ -479,12 +546,12 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Throttle instproc active { } {
+  Throttle public method active { } {
     # return the currently active requests (for debugging and introspection)
     return [array get :active]
   }
 
-  Throttle instproc add_url_stat {method url partialtimes key pa content_type pool} {
+  Throttle public method add_url_stat {method url partialtimes key pa content_type pool} {
     #ns_log notice "Throttle.add_url_stat($method,$url,$partialtimes,$key,$pa,$content_type)"
     unset -nocomplain :running_url($key,$url)
     # :log "### unset running_url($key,$url) $errmsg"
@@ -493,7 +560,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     response_time_minutes add_url_stat $url [dict get $partialtimes ms] $key
   }
-  Throttle instproc timed_add_url_stat {submitted args} {
+  Throttle public method timed_add_url_stat {submitted args} {
     set started [clock clicks -microseconds]
     :add_url_stat {*}$args
     set finished [clock clicks -microseconds]
@@ -501,13 +568,13 @@ if {"async-cmd" ni [ns_job queues]} {
     return [list $started $finished]
   }
 
-  Throttle instforward report_url_stats response_time_minutes %proc
-  Throttle instforward flush_url_stats  response_time_minutes %proc
-  Throttle instforward last100          response_time_minutes %proc
+  Throttle public forward report_url_stats response_time_minutes %proc
+  Throttle public forward flush_url_stats  response_time_minutes %proc
+  Throttle public forward last100          response_time_minutes %proc
   Throttle create throttler
 
-  Class create ThrottleTrace
-  ThrottleTrace instproc log {msg} {
+  ::nx::Class create ThrottleTrace
+  ThrottleTrace public method log {msg} {
     if {![info exists :traceFile]} {
       set file $::logdir/calls
       set :traceFile [open $file a]
@@ -515,28 +582,29 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     puts ${:traceFile} $msg
   }
-  ThrottleTrace instproc throttle_check args {
+  ThrottleTrace public method throttle_check args {
     incr :traceCounter
-    :log "CALL ${:traceCounter} [self args]"
+    :log "CALL ${:traceCounter} [current args]"
     next
   }
-  ThrottleTrace instproc add_url_stat args {
-    catch {:log "END ${:traceCounter} [self args]"}
+  ThrottleTrace public method add_url_stat args {
+    catch {:log "END ${:traceCounter} [current args]"}
     next
   }
 
   # throttle do throttler mixin ThrottleTrace
 
-  Class create TraceLongCalls
+  ::nx::Class create TraceLongCalls
+  TraceLongCalls object mixins set ::throttle_mod::State
   TraceLongCalls set count 0
-  TraceLongCalls instproc log {msg} {
+  TraceLongCalls public method log {msg} {
     set entry "[clock format [clock seconds]] -- $msg"
     long-calls.log write $entry
-    [self class] append log "$entry\n"
-    [self class] incr count
+    [current class] append log "$entry\n"
+    [current class] incr count
   }
 
-  TraceLongCalls instproc add_url_stat {method url partialtimes key pa content_type pool} {
+  TraceLongCalls public method add_url_stat {method url partialtimes key pa content_type pool} {
     regexp {^([^?]+)[?]?(.*)$} $url . url query
     #
     # conntime: time spent in connection thread in ms, not including queuing times
@@ -612,7 +680,7 @@ if {"async-cmd" ni [ns_job queues]} {
   # requests.  Requests from banned users receive a "duplicate
   # request" reply.
   #
-  Class create BanUser
+  ::nx::Class create BanUser
   # BanUser instproc throttle_check {requestKey pa url conn_time content_type community_id {context ""}} {
   #   #if {$requestKey eq 37958315} {return [list 0 0 1]}
   #   #if {[string match "155.69.25.*" $pa]} {return [list 0 0 1]}
@@ -621,70 +689,68 @@ if {"async-cmd" ni [ns_job queues]} {
 
   # Initialization already runs in this thread. A synchronous self-send
   # would dispatch queued requests before the classes below are ready.
-  throttler mixin {BanUser TraceLongCalls}
+  throttler object mixins set {BanUser TraceLongCalls}
 
   ############################
   # A simple counter class, which is able to aggregate values in some
   # higher level counters (report_to) and to keep statistics in form
   # of a trend and max values)
-  Class create Counter -parameter {
-    report
-    timeoutMs
-    {stats ""}
-    {last ""}
-    {trend ""}
-    {c 0}
-    {logging 0}
-    {nr_trend_elements [trend-elements]}
-    {nr_stats_elements [max-stats-elements]}
-  } -ad_doc {
-    This class holds the counted statistics so they do not have to be computed
-    all the time from the list of requests.
-
-    The statistics holding objects are instances of this class and initialized and called after
-    the timeoutMS
-
-    @param report Report type of the instance. This could e.g. be hours and minutes
-    @param timeoutMS How often are the statistics for this report computed
-    @param stats stats keeps nr_stats_elements highest values with timestamp.
-    These hold a list of lists of the actual stats in the form {time value}.
-    Time is given like "Thu Sep 13 09:17:30 CEST 2007".
-    This is used for displaying the maximum values
-    @param trend  trend keeps nr_trend_elements most recent values. This is used for displaying the graphics
-    @param c counter
-    @param logging If set to 1 the instance current value is logged to the counter.log file
-    @param nr_trend_elements Number of data points that are used for the trend calculation. The default of 48 translates into "48 minutes" for the Views per minute or 48 hours for the views per hour.
-    @param nr_stats_elements Number of data points for the stats values. The default of 5 will give you the highest datapoints over the whole period.
+  # This class holds the counted statistics so they do not have to be computed
+  # all the time from the list of requests.
+  #
+  # The statistics holding objects are instances of this class and initialized and called after
+  # the timeoutMS
+  #
+  # @param report Report type of the instance. This could e.g. be hours and minutes
+  # @param timeoutMS How often are the statistics for this report computed
+  # @param stats stats keeps nr_stats_elements highest values with timestamp.
+  # These hold a list of lists of the actual stats in the form {time value}.
+  # Time is given like "Thu Sep 13 09:17:30 CEST 2007".
+  # This is used for displaying the maximum values
+  # @param trend  trend keeps nr_trend_elements most recent values. This is used for displaying the graphics
+  # @param c counter
+  # @param logging If set to 1 the instance current value is logged to the counter.log file
+  # @param nr_trend_elements Number of data points that are used for the trend calculation. The default of 48 translates into "48 minutes" for the Views per minute or 48 hours for the views per hour.
+  # @param nr_stats_elements Number of data points for the stats values. The default of 5 will give you the highest datapoints over the whole period.
+  ::nx::Class create Counter -superclass ::throttle_mod::State {
+    :property report
+    :property timeoutMs
+    :property {stats ""}
+    :property {last ""}
+    :property {trend ""}
+    :property {c 0}
+    :property {logging 0}
+    :property nr_trend_elements
+    :property nr_stats_elements
   }
 
-  Counter ad_proc set_in_all_instances {var value} {
-    A helper function to set in all (direct or indirect) instances
-    an instance variable to the same value. This is used here
-    in combination with changing parameters
-  } {
-    foreach object [:allinstances] {
+  # A helper function to set in all (direct or indirect) instances
+  # an instance variable to the same value. This is used here
+  # in combination with changing parameters
+  Counter public object method set_in_all_instances {var value} {
+    foreach object [:info instances -closure] {
       $object set $var $value
     }
   }
 
-  Counter instproc ++ {} {
+  Counter public method ++ {} {
     incr :c
   }
-  Counter instproc end {} {
+  Counter public method end {} {
     if {[info exists :report]} {
-      [:report] incr c ${:c}
+      ${:report} incr c ${:c}
     }
     :finalize ${:c}
     set :c 0
   }
 
 
-  Counter instproc log_to_file {timestamp label value} {
+  Counter public method log_to_file {timestamp label value} {
     set server [ns_info server]
     counter.log write "$timestamp -- $server $label $value"
   }
 
-  Counter instproc add_value {timestamp n} {
+  Counter public method add_value {timestamp n} {
     #
     # trend keeps nr_trend_elements most recent values
     #
@@ -699,7 +765,7 @@ if {"async-cmd" ni [ns_job queues]} {
     lappend :stats [list $timestamp $n]
     set :stats [lrange [lsort -real -decreasing -index 1 ${:stats}] 0 ${:nr_stats_elements}-1]
   }
-  Counter instproc finalize {n} {
+  Counter public method finalize {n} {
     if {[info exists :to]} {
       after cancel ${:to}
       #
@@ -710,20 +776,22 @@ if {"async-cmd" ni [ns_job queues]} {
       #
       # log if necessary
       #
-      catch {if {${:logging}} {:log_to_file $now [self] $n}}
+      catch {if {${:logging}} {:log_to_file $now [current object] $n}}
       #
     } else {
-      ns_log notice "request-monitor: [self] has no timeout defined"
+      ns_log notice "request-monitor: [current object] has no timeout defined"
     }
-    set :to [after ${:timeoutMs} [list [self] end]]
+    set :to [after ${:timeoutMs} [list [current object] end]]
   }
 
-  Counter instproc init {} {
-    set :to [after ${:timeoutMs} [list [self] end]]
+  Counter public method init {} {
+    if {![info exists :nr_trend_elements]} {set :nr_trend_elements [trend-elements]}
+    if {![info exists :nr_stats_elements]} {set :nr_stats_elements [max-stats-elements]}
+    set :to [after ${:timeoutMs} [list [current object] end]]
     next
   }
-  Counter instproc destroy {} {
-    after cancel ${:to}
+  Counter public method destroy {} {
+    if {[info exists :to]} {after cancel ${:to}}
     next
   }
 
@@ -731,7 +799,7 @@ if {"async-cmd" ni [ns_job queues]} {
   Counter create minutes -timeoutMs 60000 -report hours -logging 1
   Counter create seconds -timeoutMs 1000 -report minutes
 
-  minutes proc end {} {
+  minutes public object method end {} {
     #
     # Delete overactive counters.
     #
@@ -743,8 +811,8 @@ if {"async-cmd" ni [ns_job queues]} {
   # per day. It differs from other counters by keeping track of a pair
   # of values (authenticated and non-authenticated).
 
-  Counter user_count_day -timeoutMs [expr {71000*60}] -logging 1
-  user_count_day proc end {} {
+  Counter create user_count_day -timeoutMs [expr {71000*60}] -logging 1
+  user_count_day public object method end {} {
     lassign [throttle users nr_users_per_day] ip auth
     set now [clock format [clock seconds]]
     #
@@ -752,7 +820,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # authenticated users. We also want to record the number of
     # unauthenticated users, and do this here manually.
     #
-    :log_to_file $now [self]-non-auth $ip
+    :log_to_file $now [current object]-non-auth $ip
     set :c $auth
     #
     # Perform as well bookkeeping (per default once per hour)
@@ -761,9 +829,10 @@ if {"async-cmd" ni [ns_job queues]} {
     next
   }
 
-  Class create MaxCounter -superclass Counter \
-      -parameter {{metric nr_active}} \
-      -instproc end {} {
+  ::nx::Class create MaxCounter -superclass Counter {
+    :property {metric nr_active}
+  }
+  MaxCounter public method end {} {
         set :c [Users ${:metric}]
         if {[info exists :report]} {
           if {[${:report} set c] < ${:c}} {
@@ -781,8 +850,11 @@ if {"async-cmd" ni [ns_job queues]} {
   MaxCounter create authenticated_count_minutes -metric nr_authenticated -timeoutMs 60000 \
       -report authenticated_count_hours -logging 1
 
-  Class create AvgCounter -superclass Counter \
-      -parameter {{t 0} {atleast 1}} -instproc end {} {
+  ::nx::Class create AvgCounter -superclass Counter {
+    :property {t 0}
+    :property {atleast 1}
+  }
+  AvgCounter public method end {} {
         if {${:c} > 0} {
           set avg [expr {int(${:t} * 1.0 / ${:c})}]
         } else {
@@ -797,16 +869,16 @@ if {"async-cmd" ni [ns_job queues]} {
         set :t 0
       }
 
-  Class create UrlCounter -superclass AvgCounter \
-      -parameter {
-        {truncate_check 10}
-        {max_urls 0}
-      } \
-      -set seconds [clock seconds]
+  ::nx::Class create UrlCounter -superclass AvgCounter {
+    :property {truncate_check 10}
+    :property {max_urls 0}
+  }
+  UrlCounter object mixins set ::throttle_mod::State
+  UrlCounter set seconds [clock seconds]
 
-  UrlCounter instproc add_url_stat {url ms requester} {
+  UrlCounter public method add_url_stat {url ms requester} {
     #ns_log notice "UrlCounter.add_url_stat($url,$ms,$requester)"
-    my ++
+    :++
     # :log "[self proc] $url /$ms/ $requester (${:c})"
     incr :t $ms
     #
@@ -816,7 +888,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # requests per minute.
     #
     set now [clock seconds]
-    set order [expr {($now - [[self class] set seconds]) * 10000 + ${:c}}]
+    set order [expr {($now - [[current class] set seconds]) * 10000 + ${:c}}]
     set :last100([expr {$order%99}]) [list $now $order $url $ms $requester]
 
     set has_param [regexp {^(.*)[?]} $url _ url]
@@ -827,15 +899,15 @@ if {"async-cmd" ni [ns_job queues]} {
     incr :cnt($url)
   }
 
-  UrlCounter instproc last100  {} {
+  UrlCounter public method last100  {} {
     array get :last100
   }
-  UrlCounter instproc flush_url_stats {} {
+  UrlCounter public method flush_url_stats {} {
     :log "flush_url_stats"
     unset -nocomplain :stat
     unset -nocomplain :cnt
   }
-  UrlCounter instproc url_stats {} {
+  UrlCounter public method url_stats {} {
     set result [list]
     foreach url [array names :stat] {
       lappend result [list $url [set :stat($url)] [set :cnt($url)]]
@@ -843,7 +915,7 @@ if {"async-cmd" ni [ns_job queues]} {
     set result [lsort -real -decreasing -index 1 $result]
     return $result
   }
-  UrlCounter instproc check_truncate_stats {} {
+  UrlCounter public method check_truncate_stats {} {
     #
     # Truncate statistics if necessary.
     #
@@ -860,7 +932,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     return ""
   }
-  UrlCounter instproc cleanup_stats {} {
+  UrlCounter public method cleanup_stats {} {
     #
     # We use the timer to check other parameters as well here.
     #
@@ -871,19 +943,24 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     return ""
   }
-  UrlCounter instproc report_url_stats {} {
+  UrlCounter public method report_url_stats {} {
     set stats [:check_truncate_stats]
     if {$stats eq ""} {
       set stats [:url_stats]
     }
     return $stats
   }
-  UrlCounter instproc finalize args {
+  UrlCounter public method finalize args {
     next
     #
     # Each time the timer runs out, perform the cleanup.
     #
-    after 0 [list [self] cleanup_stats]
+    if {[info exists :cleanup_timer]} {after cancel ${:cleanup_timer}}
+    set :cleanup_timer [after 0 [list [current object] cleanup_stats]]
+  }
+  UrlCounter public method destroy {} {
+    if {[info exists :cleanup_timer]} {after cancel ${:cleanup_timer}}
+    next
   }
 
   #
@@ -902,22 +979,21 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   # Class for the user tracking
 
-  Class create Users -parameter {
-    point_in_time
-    {ip24 0}
-    {auth24 0}
-  } -ad_doc {
-    This class is responsible for the user tracking and is defined only
-    in a separate Tcl thread named <code>throttle</code>.
-    For each minute within the specified <code>time-window</code> an instance
-    of this class exists keeping various statistics.
-    When a minute ends the instance dropping out of the
-    time window is destroyed. The procs of this class can be
-    used to obtain various kinds of information.
-
-    @author Gustaf Neumann
-    @cvs-id $Id$
+  # This class is responsible for the user tracking and is defined only
+  # in a separate Tcl thread named <code>throttle</code>.
+  # For each minute within the specified <code>time-window</code> an instance
+  # of this class exists keeping various statistics.
+  # When a minute ends the instance dropping out of the
+  # time window is destroyed. The procs of this class can be
+  # used to obtain various kinds of information.
+  #
+  # @author Gustaf Neumann
+  # @cvs-id $Id$
+  ::nx::Class create Users -superclass ::throttle_mod::State {
+    :property point_in_time
+    :public method point_in_time {} {return ${:point_in_time}}
   }
+  Users object mixins set ::throttle_mod::State
 
   #
   # Make sure to always provide initialized aggregated values in case
@@ -925,69 +1001,62 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   Users set ip24 0
   Users set auth24 0
+  Users set peer_count 0
   Users set retirement_queue {}
   Users set retirement_serial 0
 
-  Users ad_proc active {-full:switch}  {
-
-    Return a list of lists containing information about current
-    users. If the switch 'full' is used this list contains these users
-    who have used the server within the monitoring time window (per
-    default: 10 minutes). Otherwise, just a list of requesters
-    (user_ids or peer addresses for unauthenticated requests) is
-    returned.
-
-    If "-full" is used for each requester the last peer address, the
-    last timestamp, the number of hits, a list of values for the
-    activity calculations and the number of ip-switches the user is
-    returned.
-
-    The activity calculations are performed on base of an exponential
-    smoothing algorithm which is calculated through an aggregated
-    value, a timestamp (in minutes) and the number of hits in the
-    monitored time window.
-
-    @return list with detailed user info
-  } {
+  #
+  # Return a list of lists containing information about current
+  # users. If the switch 'full' is used this list contains these users
+  # who have used the server within the monitoring time window (per
+  # default: 10 minutes). Otherwise, just a list of requesters
+  # (user_ids or peer addresses for unauthenticated requests) is
+  # returned.
+  #
+  # If "-full" is used for each requester the last peer address, the
+  # last timestamp, the number of hits, a list of values for the
+  # activity calculations and the number of ip-switches the user is
+  # returned.
+  #
+  # The activity calculations are performed on base of an exponential
+  # smoothing algorithm which is calculated through an aggregated
+  # value, a timestamp (in minutes) and the number of hits in the
+  # monitored time window.
+  #
+  # @return list with detailed user info
+  Users public object method active {-full:switch}  {
     set inactive [:inactive_retirements]
-    set keys [array names :pa]
-    if {$inactive ne {}} {
-      set keys [lmap key $keys {
-        if {[dict exists $inactive $key]} {continue}
-        set key
-      }]
-    }
-    if {$full} {
-      set info [list]
-      set retiring [expr {[array size ::throttle_mod::minute_retirements] > 0}]
-      foreach key $keys {
-        set entry [list $key [set :pa($key)]]
-        foreach var [list timestamp hits expSmooth switches] {
-          set k ${var}($key)
-          set value [expr {[info exists :$k] ? [set :$k] : 0}]
-          if {$retiring && $var eq "hits" && [info exists :refcount($key)]} {
-            incr value -[:pending_retired_hits $key]
-          }
-          lappend entry $value
-        }
-        lappend info $entry
+    set result {}
+    set retiring [expr {[array size ::throttle_mod::minute_retirements] > 0}]
+    foreach key [array names :user_records] {
+      lassign [set :user_records($key)] peer references smooth switches
+      if {$peer eq "" || ($inactive ne {} && [dict exists $inactive $key])} {
+        continue
       }
-      return $info
-    } else {
-      return $keys
+      if {$full} {
+        set hits [expr {[info exists :hits($key)] ? [set :hits($key)] : 0}]
+        if {$retiring && $references ne ""} {
+          incr hits -[:pending_retired_hits $key]
+        }
+        lappend result [list $key $peer \
+                            [expr {[info exists :timestamp($key)] ? [set :timestamp($key)] : 0}] \
+                            $hits [expr {$smooth eq "" ? 0 : $smooth}] \
+                            [expr {$switches eq "" ? 0 : $switches}]]
+      } else {
+        lappend result $key
+      }
     }
+    return $result
   }
-  Users proc unknown { obj args } {
+  Users public object method unknown { obj args } {
     :log "unknown called with $obj $args"
   }
-  Users ad_proc nr_active {} {
-    @return number of active users (in time window)
-  } {
-    return [expr {[array size :pa] - [dict size [:inactive_retirements]]}]
+  # @return number of active users (in time window)
+  Users public object method nr_active {} {
+    return [expr {${:peer_count} - [dict size [:inactive_retirements]]}]
   }
-  Users ad_proc nr_authenticated {} {
-    @return number of authenticated users (in time window)
-  } {
+  # @return number of authenticated users (in time window)
+  Users public object method nr_authenticated {} {
     return [lindex [:nr_users_time_window] 1]
   }
 
@@ -1001,17 +1070,17 @@ if {"async-cmd" ni [ns_job queues]} {
   #   return [list $ip $auth]
   # }
 
-  Users ad_proc nr_users_time_window {} {
-    @return number of different IP addresses and authenticated users (in time window)
-  } {
+  # @return number of different IP addresses and authenticated users (in time window)
+  Users public object method nr_users_time_window {} {
     set ip 0; set auth 0; set reverseAuthDict {}; set ipDict {}
     #
-    # Separate "pa" data into authenticated and not-authenticated, where
-    # we use the authenticated data as a reverse lookup dict later.
+    # Build the authenticated peer lookup used to avoid counting the
+    # same peer again as anonymous.
     #
     set inactive [:inactive_retirements]
-    foreach {k v} [array get :pa] {
-      if {$inactive ne {} && [dict exists $inactive $k]} {
+    foreach {k record} [array get :user_records] {
+      set v [lindex $record 0]
+      if {$v eq "" || ($inactive ne {} && [dict exists $inactive $k])} {
         continue
       }
       if {[::xo::is_ip $k]} {
@@ -1036,17 +1105,15 @@ if {"async-cmd" ni [ns_job queues]} {
     return [list $ip $auth]
   }
 
-  Users ad_proc user_is_active {uid} {
-    @return boolean value whether user is active
-  } {
+  # @return boolean value whether user is active
+  Users public object method user_is_active {uid} {
     :settle_retired_user $uid
-    info exists :pa($uid)
+    return [expr {[lindex [:user_record $uid] 0] ne ""}]
   }
 
-  Users ad_proc hits {uid} {
-    @param uid request key
-    @return Number of hits by this user (in time window)
-  } {
+  # @param uid request key
+  # @return Number of hits by this user (in time window)
+  Users public object method hits {uid} {
     :settle_retired_user $uid
     if {[info exists :hits($uid)]} {
       return [set :hits($uid)]
@@ -1054,28 +1121,23 @@ if {"async-cmd" ni [ns_job queues]} {
       return 0
     }
   }
-  Users ad_proc last_pa {uid} {
-    @param uid request key
-    @return last peer address of the specified users
-  } {
+  # @param uid request key
+  # @return last peer address of the specified users
+  Users public object method last_pa {uid} {
     :settle_retired_user $uid
-    if {[info exists :pa($uid)]} {
-      return [set :pa($uid)]
-    } else {
-      return ""
-    }
+    return [lindex [:user_record $uid] 0]
   }
   # Keep the timestamp shards outside Users so that a hot reload can
   # recreate the class without copying the large last-seen table.
   namespace eval ::throttle_mod::timestamps {}
   array set ::throttle_mod::minute_retirements {}
 
-  Users proc last_click {uid} {
+  Users public object method last_click {uid} {
     upvar #0 ::throttle_mod::timestamps::shard[expr {[zlib crc32 $uid] & 255}] entries
     return [expr {[info exists entries($uid)] ? $entries($uid) : 0}]
   }
 
-  Users proc record_click {key when} {
+  Users public object method record_click {key when} {
     upvar #0 ::throttle_mod::timestamps::shard[expr {[zlib crc32 $key] & 255}] entries
     if {![info exists entries($key)]} {
       if {[::xo::is_ip $key]} {
@@ -1088,7 +1150,7 @@ if {"async-cmd" ni [ns_job queues]} {
     set entries($key) $when
   }
 
-  Users proc forget_click {key} {
+  Users public object method forget_click {key} {
     upvar #0 ::throttle_mod::timestamps::shard[expr {[zlib crc32 $key] & 255}] entries
     if {[info exists entries($key)]} {
       unset entries($key)
@@ -1101,7 +1163,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Users proc timestamp_count {} {
+  Users public object method timestamp_count {} {
     set count 0
     for {set shard 0} {$shard < 256} {incr shard} {
       incr count [array size ::throttle_mod::timestamps::shard$shard]
@@ -1109,10 +1171,10 @@ if {"async-cmd" ni [ns_job queues]} {
     return $count
   }
 
-  Users proc last_requests {uid} {
+  Users public object method last_requests {uid} {
     :settle_retired_user $uid
     set urls {}
-    if {[info exists :pa($uid)]} {
+    if {[lindex [:user_record $uid] 0] ne ""} {
       foreach i [Users info instances] {
         if {[$i exists urls($uid)]} {
           foreach u [$i set urls($uid)] { lappend urls $u }
@@ -1123,7 +1185,7 @@ if {"async-cmd" ni [ns_job queues]} {
     return $urls
   }
 
-  Users proc active_communities {} {
+  Users public object method active_communities {} {
     foreach i [Users info instances] {
       lappend communities \
           [list [$i point_in_time] [$i array names in_community]]
@@ -1134,7 +1196,7 @@ if {"async-cmd" ni [ns_job queues]} {
     return [array get community]
   }
 
-  Users proc nr_active_communities {} {
+  Users public object method nr_active_communities {} {
     foreach i [Users info instances] {
       foreach c [$i array names in_community] {
         set community($c) 1
@@ -1144,7 +1206,7 @@ if {"async-cmd" ni [ns_job queues]} {
     return [incr n -1];   # subtract "non-community" with empty string id
   }
 
-  Users proc in_community {community_id} {
+  Users public object method in_community {community_id} {
     set users [list]
     foreach i [Users info instances] {
       if {[$i exists in_community($community_id)]} {
@@ -1157,10 +1219,10 @@ if {"async-cmd" ni [ns_job queues]} {
     return $users
   }
 
-  Users proc current_object {} {
+  Users public object method current_object {} {
     set now   [clock seconds]
     set mkey  [expr { ($now / 60) % [throttler timeWindow]}]
-    set obj   [self]::users::$mkey
+    set obj   [current object]::users::$mkey
 
     if {$mkey ne ${:last_mkey}} {
       if {${:last_mkey} ne ""} {:purge_access_stats}
@@ -1174,19 +1236,19 @@ if {"async-cmd" ni [ns_job queues]} {
     return $obj
   }
 
-  Users proc purge_access_stats {} {
+  Users public object method purge_access_stats {} {
     set time [clock seconds]
     # purge stale entries (for low traffic)
     set secs [expr {[throttler timeWindow] * 60}]
-    if { [info commands [self]::users::${:last_mkey}] ne ""
-         && $time - [[self]::users::${:last_mkey} point_in_time] > $secs
+    if { [info commands [current object]::users::${:last_mkey}] ne ""
+         && $time - [[current object]::users::${:last_mkey} point_in_time] > $secs
        } {
       # No requests for a while. All existing minutes have expired.
-      foreach element [[self]::users info children] {
+      foreach element [[current object]::users info children] {
         :retire_minute $element $time
       }
     } else {
-      foreach element [[self]::users info children] {
+      foreach element [[current object]::users info children] {
         if {[$element point_in_time] < $time - $secs} {
           :retire_minute $element $time
         }
@@ -1194,7 +1256,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Users proc retire_minute {obj now} {
+  Users public object method retire_minute {obj now} {
     # Release the expired minute's URL and community data immediately.
     # Retain only the hit counts needed to settle its references.
     if {[$obj exists active]} {
@@ -1210,7 +1272,7 @@ if {"async-cmd" ni [ns_job queues]} {
     $obj destroy
   }
 
-  Users proc settle_retired_user {key} {
+  Users public object method settle_retired_user {key} {
     upvar #0 ::throttle_mod::minute_retirements pending
     foreach id ${:retirement_queue} {
       if {[dict exists $pending($id) $key]} {
@@ -1221,7 +1283,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Users proc pending_retired_hits {key} {
+  Users public object method pending_retired_hits {key} {
     upvar #0 ::throttle_mod::minute_retirements pending
     set total 0
     foreach id ${:retirement_queue} {
@@ -1232,7 +1294,7 @@ if {"async-cmd" ni [ns_job queues]} {
     return $total
   }
 
-  Users proc inactive_retirements {} {
+  Users public object method inactive_retirements {} {
     # Account for expired references even when an aggregate is read between
     # slices. Peers with no refcount follow decrRefCount's logout behavior.
     upvar #0 ::throttle_mod::minute_retirements pending
@@ -1240,9 +1302,10 @@ if {"async-cmd" ni [ns_job queues]} {
     set counts {}
     foreach id ${:retirement_queue} {
       dict for {key hits} $pending($id) {
-        if {[info exists :pa($key)] && [info exists :refcount($key)]} {
+        lassign [:user_record $key] peer references
+        if {$peer ne "" && $references ne ""} {
           dict incr counts $key
-          if {[dict get $counts $key] >= [set :refcount($key)]} {
+          if {[dict get $counts $key] >= $references} {
             dict set inactive $key 1
           }
         }
@@ -1251,7 +1314,7 @@ if {"async-cmd" ni [ns_job queues]} {
     return $inactive
   }
 
-  Users proc retirement_slice {} {
+  Users public object method retirement_slice {} {
     unset :retirement_timer
     upvar #0 ::throttle_mod::minute_retirements pending
     set start [clock clicks -microseconds]
@@ -1286,7 +1349,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Users proc finish_retirements {} {
+  Users public object method finish_retirements {} {
     # Snapshot, reload and shutdown need fully settled accounting.
     if {[info exists :retirement_timer]} {
       after cancel ${:retirement_timer}
@@ -1303,34 +1366,59 @@ if {"async-cmd" ni [ns_job queues]} {
     set :retirement_queue {}
   }
 
-  Users proc community_access {requester pa community_id} {
+  Users public object method community_access {requester pa community_id} {
     set obj [:current_object]
     :settle_retired_user $requester
     $obj community_access $requester $pa $community_id
   }
 
-  Users proc entered_community {key now community_id data reason} {
-    #ns_log notice "=== user $key entered community $community_id at $now reason $reason"
-    set :user_in_community($key) [dict replace $data \
-                                      community_id $community_id \
-                                      community_clicks 1 \
-                                      community_start $now]
+  # A record stores peer, minute references, smoothing, peer switches, and
+  # community data in that order. Hits and daily timestamps keep their
+  # independent lifetimes.
+  Users public object method user_record {key} {
+    return [expr {[info exists :user_records($key)] ? [set :user_records($key)] : {{} {} {} {} {}}}]
   }
 
-  Users proc left_community {key pa now community_id data reason} {
+  Users public object method store_user_record {key record} {
+    lassign $record peer
+    set oldPeer [lindex [:user_record $key] 0]
+    incr :peer_count [expr {($peer ne "") - ($oldPeer ne "")}]
+    if {$record eq {{} {} {} {} {}}} {
+      unset -nocomplain :user_records($key)
+    } else {
+      set :user_records($key) $record
+    }
+  }
+
+  Users public object method set_community {key data} {
+    if {![info exists :user_records($key)]} {
+      set :user_records($key) {{} {} {} {} {}}
+    }
+    lset :user_records($key) 4 $data
+  }
+
+  Users public object method entered_community {key now community_id data reason} {
+    #ns_log notice "=== user $key entered community $community_id at $now reason $reason"
+    :set_community $key [dict replace $data \
+                            community_id $community_id \
+                            community_clicks 1 \
+                            community_start $now]
+  }
+
+  Users public object method left_community {key pa now community_id data reason} {
     set seconds [expr {$now - [dict get $data community_start]}]
     set clicks [dict get $data community_clicks]
     dict unset data community_start
     dict unset data community_clicks
     dict unset data community_id
-    set :user_in_community($key) $data
+    :set_community $key $data
     #ns_log notice "=== user $key left community $community_id at $now reason $reason after $seconds seconds clicks $clicks"
     if {[do_track_activity] && $seconds > 0} {
       xo::job_enqueue [list ::xo::request_monitor_record_community_activity $key $pa $community_id $seconds $clicks $reason]
     }
   }
 
-  Users proc left_system {key pa now data reason} {
+  Users public object method left_system {key pa now data reason} {
     if {[dict exists $data start]} {
       set seconds [expr {$now - [dict get $data start]}]
       set clicks [dict get $data clicks]
@@ -1349,10 +1437,15 @@ if {"async-cmd" ni [ns_job queues]} {
     if {[do_track_activity] && $seconds > 0} {
       xo::job_enqueue [list ::xo::request_monitor_record_activity $key $pa $seconds $clicks $reason]
     }
-    unset -nocomplain :user_in_community($key) :refcount($key) :pa($key) :expSmooth($key) :switches($key)
+    if {[info exists :user_records($key)]} {
+      if {[lindex [set :user_records($key)] 0] ne ""} {
+        incr :peer_count -1
+      }
+      unset :user_records($key)
+    }
   }
 
-  Users instproc init {} {
+  Users public method init {} {
     next
     #
     # The following event is a heart-beat just necessary for idle
@@ -1361,17 +1454,15 @@ if {"async-cmd" ni [ns_job queues]} {
     # the same time that last_mkey never points to an invalid object.
     #
     set ms [expr {([time-window] * 60000) + 1000}]
-    after $ms [list [self class] current_object]
+    set :heartbeat [after $ms [list [current class] current_object]]
   }
 
-  Users instproc community_access {key pa community_id} {
-    set class [self class]
+  Users public method community_access {key pa community_id} {
+    set class [current class]
     set now [clock seconds]
-    set var user_in_community($key)
+    set data [lindex [$class user_record $key] 4]
 
-    #ns_log notice "=== [self] community_access $key $community_id have timestamp [$class exists timestamp($key)] in community [$class exists $var]"
-
-    if {[$class exists $var]} {
+    if {$data ne ""} {
       #
       # The user was already in a community.
       #
@@ -1381,7 +1472,6 @@ if {"async-cmd" ni [ns_job queues]} {
         #
         return
       }
-      set data [$class set $var]
       set old_community_id [dict get $data community_id]
       if {$old_community_id != $community_id} {
         #
@@ -1393,7 +1483,7 @@ if {"async-cmd" ni [ns_job queues]} {
       } else {
         dict incr data clicks
         dict incr data community_clicks
-        $class set $var $data
+        $class set_community $key $data
       }
     } else {
       #
@@ -1401,7 +1491,6 @@ if {"async-cmd" ni [ns_job queues]} {
       #
       set data [list start $now clicks 1]
       Users entered_community $key $now $community_id $data new
-      set $var 1
     }
 
     #
@@ -1414,49 +1503,41 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Users instproc check_pa_change {key pa url} {
-    set class [self class]
-    #
-    # Check, if we have already a peer address for the given user.
-    #
-    if {[$class exists pa($key)]} {
-      #
-      # Check, if the peer address changed. This might be some
-      # indication, that multiple users are working under the same
-      # user_id, or that the identity was hijacked. Therefore, we
-      # note such occurrences.
-      #
-      if {[$class set pa($key)] ne $pa} {
-        $class incr switches($key)
-        # log the change
+  Users public method check_pa_change {key pa url} {
+    set class [current class]
+    set record [$class user_record $key]
+    lassign $record oldPeer references smooth switches
+    if {$oldPeer ne ""} {
+      if {$oldPeer ne $pa} {
+        lset record 3 [expr {$switches eq "" ? 1 : $switches + 1}]
+        $class store_user_record $key $record
         set timestamp [clock format [clock seconds]]
-        switches.log write "$timestamp -- switch -- $key from\
-         [$class set pa($key)] to $pa $url"
+        switches.log write "$timestamp -- switch -- $key from $oldPeer to $pa $url"
       }
-    } elseif {[$class exists pa($pa)]} {
-      #
-      # We have for this peer address already an entry. Since we do
-      # not want to count this user twice, we assume, that this is the
-      # same user, when the requests were within a short time period.
-      #
-      set last [$class last_click $pa]
-      if {$last != 0 && [clock seconds] - $last < 60} {
-        #ns_log notice "=== turn anonymous user from $pa into authenticated user $key"
-
-        if {[$class exists user_in_community($pa)]} {
-          $class set user_in_community($key) [$class set user_in_community($pa)]
+    } else {
+      set anonymous [$class user_record $pa]
+      if {[lindex $anonymous 0] ne ""} {
+        set last [$class last_click $pa]
+        if {$last != 0 && [clock seconds] - $last < 60} {
+          # Transfer the peer and community while preserving the anonymous
+          # minute references until their buckets expire.
+          lset record 0 [lindex $anonymous 0]
+          if {[lindex $anonymous 4] ne ""} {
+            lset record 4 [lindex $anonymous 4]
+          }
+          $class store_user_record $key $record
+          $class record_click $key $last
+          lset anonymous 0 {}
+          $class store_user_record $pa $anonymous
+          $class forget_click $pa
+          ns_log notice "UNSET timestamp($pa) turned into timestamp($key)"
         }
-        $class set pa($key) [$class set pa($pa)]
-        $class record_click $key $last
-        $class unset pa($pa)
-        $class forget_click $pa
-        ns_log notice "UNSET timestamp($pa) turned into timestamp($key)"
       }
     }
   }
 
-  Users instproc addKey {key pa url community_id is_embedded_request} {
-    #ns_log notice "=== [self] addKey $key $pa $url '$community_id' $is_embedded_request"
+  Users public method addKey {key pa url community_id is_embedded_request} {
+    #ns_log notice "=== [current object] addKey $key $pa $url '$community_id' $is_embedded_request"
     #
     # This method stores information about the current request partly
     # in the round-robin objects of the specified time windows, and
@@ -1465,7 +1546,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # key: either user_id or peer address
     # pa:  peer address
     #
-    set class [self class]
+    set class [current class]
 
     # A busy peer can return before its expired minute is drained.
     # Close its old activity before recording the new request.
@@ -1508,17 +1589,9 @@ if {"async-cmd" ni [ns_job queues]} {
       #
       if {[string match "*/logout" $url]} {
         set now [clock seconds]
-        set var user_in_community($key)
-        if {[$class exists $var]} {
-          set data [$class set $var]
-          if {[dict exists $data community_id]} {
-            #
-            # Logout from "community"
-            #
-            Users left_community $key $pa $now [dict get $data community_id] $data logout
-          }
-        } else {
-          set data ""
+        set data [lindex [$class user_record $key] 4]
+        if {[dict exists $data community_id]} {
+          Users left_community $key $pa $now [dict get $data community_id] $data logout
         }
         #
         # Logout from the system
@@ -1538,14 +1611,14 @@ if {"async-cmd" ni [ns_job queues]} {
     #
     $class incr hits($key)
     $class record_click $key [clock seconds]
-    #ns_log notice "[self] addKey ENDS  $class timestamp($key) [$class set timestamp($key)] counter $counter value [set $counter]"
+    #ns_log notice "[current object] addKey ENDS  $class timestamp($key) [$class set timestamp($key)] counter $counter value [set $counter]"
   }
 
-  Users instproc add_view {uid} {
+  Users public method add_view {uid} {
     # :log "#### add_view $uid"
     incr :views($uid)
   }
-  Users proc views_per_minute {uid} {
+  Users public object method views_per_minute {uid} {
     set mins 0
     set views 0
     set key views($uid)
@@ -1561,14 +1634,15 @@ if {"async-cmd" ni [ns_job queues]} {
     return 0
   }
 
-  Users instproc destroy {} {
-    set class [self class]
+  Users public method destroy {} {
+    if {[info exists :heartbeat]} {after cancel ${:heartbeat}}
+    set class [current class]
     set retirementStarted ""
     if {[info exists ::throttle_mod::timing_depth] && $::throttle_mod::timing_depth > 0} {
       set retirementStarted [clock clicks -microseconds]
     }
-    #ns_log notice "=== [self] destroy [array names :active]"
-    if {[Users exists last_mkey] && [Users set last_mkey] eq [self]} {
+    #ns_log notice "=== [current object] destroy [array names :active]"
+    if {[Users exists last_mkey] && [Users set last_mkey] eq [current object]} {
       Users set last_mkey ""
     }
     set retired 0
@@ -1588,10 +1662,14 @@ if {"async-cmd" ni [ns_job queues]} {
       }
     }
   }
-  Users proc expSmooth {ts key} {
+  Users public object method expSmooth {ts key} {
     set mins [expr {$ts/60}]
-    if {[info exists :expSmooth($key)]} {
-      lassign [set :expSmooth($key)] _ aggval lastmins hits
+    if {![info exists :user_records($key)]} {
+      set :user_records($key) {{} {} {} {} {}}
+    }
+    set smooth [lindex [set :user_records($key)] 2]
+    if {$smooth ne ""} {
+      lassign $smooth _ aggval lastmins hits
       set mindiff [expr {$mins-$lastmins}]
       if {$mindiff == 0} {
         incr hits
@@ -1605,65 +1683,64 @@ if {"async-cmd" ni [ns_job queues]} {
       set aggval 1.0
     }
     if {![info exists retval]} {set retval $aggval}
-    set :expSmooth($key) [list $retval $aggval $mins $hits]
+    lset :user_records($key) 2 [list $retval $aggval $mins $hits]
     return $retval
   }
 
-  Users proc incrRefCount {key pa} {
+  Users public object method incrRefCount {key pa} {
     #
     # This method is called whenever the user (key) was seen the first
     # time in the current minute.
     #
-    incr :refcount($key)
-    set :pa($key) $pa
+    if {![info exists :user_records($key)]} {
+      set :user_records($key) {{} {} {} {} {}}
+    }
+    lassign [set :user_records($key)] peer references
+    incr :peer_count [expr {($pa ne "") - ($peer ne "")}]
+    lset :user_records($key) 0 $pa
+    lset :user_records($key) 1 [expr {$references eq "" ? 1 : $references + 1}]
   }
 
-  Users proc decrRefCount {key hitcount now} {
-    #ns_log notice "=== decrRefCount $key $hitcount"
-    if {[info exists :refcount($key)]} {
-      set x [incr :refcount($key) -1]
-      incr :hits($key) -$hitcount
-      if {$x < 1} {
-        #
-        # The user fell out of the per-minute objects due to
-        # inactivity.
-        #
-        set isIp [::xo::is_ip $key]
-        set pa [expr {$isIp ? $key : [info exists :pa($key)] ? [set :pa($key)] : "unknown"}]
-        set var :user_in_community($key)
-        if {[info exists $var]} {
-          set data [set $var]
-          Users left_community $key $pa $now [dict get $data community_id] $data inactive
-          Users left_system $key $pa $now $data inactive
-        } else {
-          Users left_system $key $pa $now {} inactive
-          if {!$isIp} {
-            #
-            # It is ok, when the user has only accessed blackisted
-            # content, but when the user was logged in, this should
-            # not happen - it is at least unusual
-            #
-            set address [expr {[info exists :pa($pa)] ? "peer address [set :pa($pa)]" : ""}]
-            ns_log warning "no community info for $key available $address"
-          }
-        }
-      }
-    } else {
-      #Users left_system $key $pa [clock seconds] {} inactive-error
+  Users public object method decrRefCount {key hitcount now} {
+    lassign [:user_record $key] peer references smooth switches data
+    if {$references eq ""} {
       ns_log notice "no refcount for $key available, probably explicit logout"
+      return
+    }
+
+    incr :hits($key) -$hitcount
+    if {$references > 1} {
+      lset :user_records($key) 1 [expr {$references - 1}]
+      return
+    }
+
+    set isIp [::xo::is_ip $key]
+    set pa [expr {$isIp ? $key : $peer eq "" ? "unknown" : $peer}]
+    if {$data ne ""} {
+      :left_community $key $pa $now [dict get $data community_id] $data inactive
+      :left_system $key $pa $now $data inactive
+    } else {
+      :left_system $key $pa $now {} inactive
+      if {!$isIp} {
+        set peerAddress [lindex [:user_record $pa] 0]
+        set address [expr {$peerAddress eq "" ? "" : "peer address $peerAddress"}]
+        ns_log warning "no community info for $key available $address"
+      }
     }
   }
 
-  Users proc forget_community {community_id} {
+  Users public object method forget_community {community_id} {
     #
     # Forget all the data about users in a community, meant to be
     # called when a community is being deleted, so that we stop its
     # tracking.
     #
     :finish_retirements
-    foreach {key data} [array get :user_in_community] {
-      if {[dict get $data community_id] == $community_id} {
-        unset -nocomplain :user_in_community($key)
+    foreach {key record} [array get :user_records] {
+      set data [lindex $record 4]
+      if {$data ne "" && [dict get $data community_id] == $community_id} {
+        lset record 4 {}
+        :store_user_record $key $record
       }
     }
     foreach i [Users info instances] {
@@ -1671,7 +1748,47 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Users proc import_timestamps {} {
+  Users public object method import_user_records {} {
+    # Old checkpoints and the first reload expose each field as an array.
+    foreach field {pa refcount expSmooth switches user_in_community} index {0 1 2 3 4} {
+      if {[array exists :$field]} {
+        foreach {key value} [array get :$field] {
+          set record [:user_record $key]
+          lset record $index $value
+          :store_user_record $key $record
+        }
+        unset :$field
+      }
+    }
+  }
+
+  Users public object method user_record_checkpoint {} {
+    # Keep disk checkpoints compatible with the previous worker layout.
+    set fields {pa {} refcount {} expSmooth {} switches {} user_in_community {}}
+    foreach {key record} [array get :user_records] {
+      foreach field {pa refcount expSmooth switches user_in_community} value $record {
+        if {$value ne ""} {
+          dict lappend fields $field $key $value
+        }
+      }
+    }
+    set commands {}
+    dict for {field entries} $fields {
+      if {$entries ne {}} {
+        lappend commands [list ::Users array set $field $entries]
+      }
+    }
+    return $commands
+  }
+
+  Users public object method discard_communities {} {
+    foreach {key record} [array get :user_records] {
+      lset record 4 {}
+      :store_user_record $key $record
+    }
+  }
+
+  Users public object method import_timestamps {} {
     # Old dumps and the first upgrade reload supply an unsharded array.
     if {[array exists :timestamp]} {
       foreach key [array names :timestamp] {
@@ -1685,7 +1802,7 @@ if {"async-cmd" ni [ns_job queues]} {
     return false
   }
 
-  Users proc compute_nr_users_per_day {} {
+  Users public object method compute_nr_users_per_day {} {
     set :ip24 0
     set :auth24 0
     upvar #0 ::throttle_mod::timestamps::authenticated authenticated
@@ -1705,11 +1822,11 @@ if {"async-cmd" ni [ns_job queues]} {
     unset -nocomplain ::throttle_mod::timestamps::index_remaining
   }
 
-  Users proc nr_users_per_day {} {
+  Users public object method nr_users_per_day {} {
     return [list ${:ip24} ${:auth24}]
   }
 
-  Users proc authenticated_users_per_day {} {
+  Users public object method authenticated_users_per_day {} {
     set rows {}
     foreach key [array names ::throttle_mod::timestamps::authenticated] {
       lappend rows [list $key [:last_click $key]]
@@ -1718,7 +1835,7 @@ if {"async-cmd" ni [ns_job queues]} {
                 indexed [expr {![info exists ::throttle_mod::timestamps::index_remaining]}]]
   }
 
-  Users proc all_users_per_day_page {page} {
+  Users public object method all_users_per_day_page {page} {
     set pageSize 100
     set pageCount [expr {max(1, (${:ip24} + ${:auth24} + $pageSize - 1) / $pageSize)}]
     set page [expr {min(max(1, $page), $pageCount)}]
@@ -1744,7 +1861,7 @@ if {"async-cmd" ni [ns_job queues]} {
     return [dict create counts [:nr_users_per_day] rows $rows page $page pageCount $pageCount]
   }
 
-  Users proc users_per_day {} {
+  Users public object method users_per_day {} {
     set ip {}; set auth {}
     for {set shard 0} {$shard < 256} {incr shard} {
       upvar #0 ::throttle_mod::timestamps::shard$shard entries
@@ -1759,7 +1876,7 @@ if {"async-cmd" ni [ns_job queues]} {
     return [list $ip $auth]
   }
 
-  Users proc time_window_cleanup {} {
+  Users public object method time_window_cleanup {} {
     #
     # Purge stale entries (maintenance only)
     #
@@ -1769,23 +1886,23 @@ if {"async-cmd" ni [ns_job queues]} {
     set now [clock seconds]
     set maxdiff [expr {[throttler timeWindow] * 60}]
 
-    foreach i [array names :pa] {
-      set last [:last_click $i]
-      if {$last == 0 || $now - $last > $maxdiff} {
-        #ns_log notice "=== time_window_cleanup unsets pa($i)"
-        unset -nocomplain :pa($i) :refcount($i) :expSmooth($i) :switches($i)
-      }
-    }
-
-    foreach i [array names :refcount] {
-      if {![info exists :pa($i)]} {
-        #ns_log notice "throttle: void refcount for $i"
-        unset :refcount($i)
+    foreach {key record} [array get :user_records] {
+      lassign $record peer references smooth switches data
+      if {$peer eq ""} {
+        if {$references ne ""} {
+          lset record 1 {}
+          :store_user_record $key $record
+        }
+      } else {
+        set last [:last_click $key]
+        if {$last == 0 || $now - $last > $maxdiff} {
+          :store_user_record $key [list {} {} {} {} $data]
+        }
       }
     }
   }
 
-  Users proc expire_timestamp_shard {shard cutoff} {
+  Users public object method expire_timestamp_shard {shard cutoff} {
     upvar #0 ::throttle_mod::timestamps::shard$shard entries
     upvar #0 ::throttle_mod::timestamps::authenticated authenticated
     upvar #0 ::throttle_mod::timestamps::index_remaining indexRemaining
@@ -1808,14 +1925,14 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  Users proc expire_next_timestamp_shard {shard} {
+  Users public object method expire_next_timestamp_shard {shard} {
     :expire_timestamp_shard $shard [expr {[clock seconds] - 86400}]
     # Yield between shards. A full pass takes about 64 seconds plus
     # time spent on other worker events.
     after 250 [list ::Users expire_next_timestamp_shard [expr {($shard + 1) & 255}]]
   }
 
-  Users proc perDayCleanup {} {
+  Users public object method perDayCleanup {} {
     :time_window_cleanup
     dump write
   }
@@ -1839,9 +1956,9 @@ if {"async-cmd" ni [ns_job queues]} {
     ns_log notice "slow request: mapping of '$url' moved to '$pool' connection pool will be canceled in $ms ms"
   }
 
-  Object create dump
+  ::throttle_mod::State create dump
   dump set file ${logdir}/throttle-data.dump
-  dump proc read {} {
+  dump public object method read {} {
     if {[ad_file readable ${:file}]} {
       # in case of disk-full, the file might be damaged, so make sure,
       # we can continue
@@ -1851,6 +1968,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     # The dump file data is merged with maybe preexisting data
     # make sure to adjust the counters and timings.
+    Users import_user_records
     Users import_timestamps
     Users time_window_cleanup
     Users compute_nr_users_per_day
@@ -1859,12 +1977,12 @@ if {"async-cmd" ni [ns_job queues]} {
     # very recent (e.g. younger than 3 munutes)
     #
     if {[ad_file readable ${:file}] && ([clock seconds] - [ad_file mtime ${:file}] > 180)} {
-      Users unset -nocomplain user_in_community
+      Users discard_communities
     }
   }
-  dump proc collect {} {
+  dump public object method collect {{-live false}} {
     Users finish_retirements
-    set cmds {}
+    set cmds [expr {$live ? {} : [Users user_record_checkpoint]}]
     #
     # Dump most variables of the object ::Users
     #
@@ -1874,7 +1992,8 @@ if {"async-cmd" ni [ns_job queues]} {
       # No need to preserve "last_mkey" (just for internal purposes)
       # and "hits" (might be large).
       #
-      if {$var in {last_mkey hits retirement_queue retirement_serial retirement_at retirement_timer}} {
+      if {$var in {last_mkey hits retirement_queue retirement_serial retirement_at retirement_timer}
+          || (!$live && $var in {user_records peer_count})} {
         continue
       }
 
@@ -1890,7 +2009,7 @@ if {"async-cmd" ni [ns_job queues]} {
     return $cmds
   }
 
-  dump proc write_chunk {temporary path shard cmds} {
+  dump public object method write_chunk {temporary path shard cmds} {
     set mode [expr {$shard == 0 ? {WRONLY CREAT EXCL} : {WRONLY APPEND}}]
     set out [open $temporary $mode 0600]
     try {
@@ -1905,7 +2024,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  dump proc checkpoint_chunk {path temporary shard} {
+  dump public object method checkpoint_chunk {path temporary shard} {
     set state request-monitor:dump-state
     set pending request-monitor:dump-pending
     if {$shard > 0} {
@@ -1921,7 +2040,7 @@ if {"async-cmd" ni [ns_job queues]} {
       lappend cmds [list array set $var [array get $var]]
       # Copy this procedure body into the job. The job interpreter need
       # not have the worker's objects and owns all normal file I/O.
-      set command [list apply [list {temporary path shard cmds} [:info body write_chunk]] \
+      set command [list apply [list {temporary path shard cmds} [:info object method body write_chunk]] \
                        $temporary $path $shard $cmds]
       nsv_set $state $temporary writing
       ns_job queue -detached async-cmd [list apply {{command state pending temporary path shard} {
@@ -1952,7 +2071,7 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  dump proc write {{-sync false}} {
+  dump public object method write {{-sync false}} {
     set path ${:file}
     set pending request-monitor:dump-pending
     # Keep one snapshot in flight per file. A shutdown dump can be
@@ -1984,7 +2103,7 @@ if {"async-cmd" ni [ns_job queues]} {
 
   # initialization of Users class object
   #Users perDayCleanup
-  Object create Users::users
+  ::nx::Object create Users::users
   Users set last_mkey ""
 
   # for debugging purposes: return all running timers
@@ -1997,8 +2116,16 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   # define a class value, which refreshes itself all "refresh" ms.
   #
-  Class create Value -parameter {{value ""} {refresh 10000}}
-  Value instproc updateValue {} {set :handle [after ${:refresh} [list [self] updateValue]]}
+  ::nx::Class create Value -superclass ::throttle_mod::State {
+    :property {value ""}
+    :property {refresh 10000}
+    :public method value {} {return ${:value}}
+    :public method destroy {} {
+      if {[info exists :handle]} {after cancel ${:handle}}
+      next
+    }
+  }
+  Value public method updateValue {} {set :handle [after ${:refresh} [list [current object] updateValue]]}
 
   #
   # Define an object loadAvg.
@@ -2006,7 +2133,7 @@ if {"async-cmd" ni [ns_job queues]} {
   # query with: "throttle do loadAvg value"
   #
   Value create loadAvg
-  loadAvg proc updateValue {} {
+  loadAvg public object method updateValue {} {
     set procloadavg /proc/loadavg
     if {[ad_file readable $procloadavg]} {
       set f [open $procloadavg];
@@ -2070,6 +2197,7 @@ if {"async-cmd" ni [ns_job queues]} {
       {*}$command
     }
     unset -nocomplain savedUsers command
+    Users import_user_records
     if {[Users import_timestamps]} {
       Users compute_nr_users_per_day
     } elseif {![array exists ::throttle_mod::timestamps::authenticated]} {
