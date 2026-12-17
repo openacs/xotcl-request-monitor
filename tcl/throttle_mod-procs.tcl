@@ -724,6 +724,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # @param logging If set to 1 the instance current value is logged to the counter.log file
     # @param nr_trend_elements Number of data points that are used for the trend calculation. The default of 48 translates into "48 minutes" for the Views per minute or 48 hours for the views per hour.
     # @param nr_stats_elements Number of data points for the stats values. The default of 5 will give you the highest datapoints over the whole period.
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
 
     :property report
     :property timeoutMs
@@ -1002,11 +1003,13 @@ if {"async-cmd" ni [ns_job queues]} {
     #
     # @author Gustaf Neumann
     # @cvs-id $Id$
+    # @script packages/xotcl-request-monitor/tcl/throttle_mod-procs.tcl
 
     :property point_in_time
     :public method point_in_time {} {return ${:point_in_time}}
   }
   unset createDocumentedClass
+  set usersInitBlock [::nsf::var::set ::Users __cmd(__initblock)]
   Users object mixins set ::throttle_mod::State
 
   #
@@ -2004,9 +2007,10 @@ if {"async-cmd" ni [ns_job queues]} {
     foreach var [$o info vars] {
       #
       # No need to preserve "last_mkey" (just for internal purposes)
-      # and "hits" (might be large).
+      # and "hits" (might be large). __cmd holds class definition metadata,
+      # which must come from the current code.
       #
-      if {$var in {last_mkey hits retirement_queue retirement_serial retirement_at retirement_timer}
+      if {$var in {__cmd last_mkey hits retirement_queue retirement_serial retirement_at retirement_timer}
           || (!$live && $var in {user_records peer_count})} {
         continue
       }
@@ -2223,6 +2227,10 @@ if {"async-cmd" ni [ns_job queues]} {
   } else {
     dump read
   }
+  # An older checkpoint may still contain the previous class definition.
+  ::nsf::var::set ::Users __cmd(__initblock) $usersInitBlock
+  unset usersInitBlock
+
   # This timer belongs to the persistent worker and survives a reload.
   if {$throttleInitMode eq "startup" || ![info exists ::throttle_mod::expiry_started]} {
     after 250 [list ::Users expire_next_timestamp_shard 0]
