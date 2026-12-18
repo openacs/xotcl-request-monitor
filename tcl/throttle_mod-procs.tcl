@@ -15,6 +15,11 @@ if {"async-cmd" ni [ns_job queues]} {
   package require nx
   set throttleInitStart [clock clicks -microseconds]
   set throttleInitMode [expr {[::nsf::is class ::Users] ? "reload" : "startup"}]
+  set preserveUsers [expr {$throttleInitMode eq "reload"
+                          && [::nsf::is object,type=::nx::Class ::Users]
+                          && [::Users exists peer_count]
+                          && [::nsf::is class ::throttle_mod::State]}]
+  set preservedMinutes 0
 
   # Install this body on the old NX class during reload as well, so the
   # first reload after deployment can measure the instances it retires.
@@ -34,16 +39,44 @@ if {"async-cmd" ni [ns_job queues]} {
       set retired [dict size ${:active}]
       set measureReload [info exists ::throttle_mod::reload_destroy_work]
       if {$measureReload} {
+        set refCountCalls $retired
         set started [clock clicks -microseconds]
       }
-      dict for {key hits} ${:active} {
-        $class decrRefCount $key $hits $now
+      if {$measureReload && [array exists ::throttle_mod::reload_destroy_batch]} {
+        upvar #0 ::throttle_mod::reload_destroy_batch batch
+        ::nsf::var::import $class {user_records users}
+        dict for {key hits} ${:active} {
+          if {[info exists batch($key)]} {
+            lassign $batch($key) remaining refs totalHits
+            incr totalHits $hits
+            if {[incr remaining -1] == 0} {
+              $class decrRefCount $key $totalHits $now $refs
+              unset batch($key)
+            } else {
+              set batch($key) [list $remaining $refs $totalHits]
+              incr refCountCalls -1
+            }
+          } elseif {[info exists users($key)]
+                    && [set refs [lindex $users($key) 1]] ne "" && $refs > 1} {
+            # Complete accounting at the original final visit so logout
+            # and activity tracking run in the same order.
+            set batch($key) [list [expr {$refs - 1}] $refs $hits]
+            incr refCountCalls -1
+          } else {
+            $class decrRefCount $key $hits $now
+          }
+        }
+      } else {
+        dict for {key hits} ${:active} {
+          $class decrRefCount $key $hits $now
+        }
       }
       if {$measureReload} {
         set elapsed [expr {[clock clicks -microseconds] - $started}]
-        lassign $::throttle_mod::reload_destroy_work keys elapsedUs
+        lassign $::throttle_mod::reload_destroy_work keys elapsedUs calls
         set ::throttle_mod::reload_destroy_work \
-            [list [expr {$keys + $retired}] [expr {$elapsedUs + $elapsed}]]
+            [list [expr {$keys + $retired}] [expr {$elapsedUs + $elapsed}] \
+                 [expr {$calls + $refCountCalls}]]
       }
     }
     try {
@@ -52,6 +85,35 @@ if {"async-cmd" ni [ns_job queues]} {
       if {$retirementStarted ne ""} {
         lappend ::throttle_mod::timing_retirement $retired \
             [expr {[clock clicks -microseconds] - $retirementStarted}] 1
+      }
+    }
+  }
+
+  set throttleDecrRefCountArgs {key hitcount now {retiredRefs 1}}
+  set throttleDecrRefCountBody {
+    lassign [:user_record $key] peer references smooth switches data
+    if {$references eq ""} {
+      ns_log notice "no refcount for $key available, probably explicit logout"
+      return
+    }
+
+    incr :hits($key) -$hitcount
+    if {$references > $retiredRefs} {
+      lset :user_records($key) 1 [expr {$references - $retiredRefs}]
+      return
+    }
+
+    set isIp [::xo::is_ip $key]
+    set pa [expr {$isIp ? $key : $peer eq "" ? "unknown" : $peer}]
+    if {$data ne ""} {
+      :left_community $key $pa $now [dict get $data community_id] $data inactive
+      :left_system $key $pa $now $data inactive
+    } else {
+      :left_system $key $pa $now {} inactive
+      if {!$isIp} {
+        set peerAddress [lindex [:user_record $pa] 0]
+        set address [expr {$peerAddress eq "" ? "" : "peer address $peerAddress"}]
+        ns_log warning "no community info for $key available $address"
       }
     }
   }
@@ -81,7 +143,11 @@ if {"async-cmd" ni [ns_job queues]} {
   # Users is intact. Counter and AsyncLogFile destructors only cancel
   # their timer or close their handle, so they do not depend on methods
   # or shared accounting on the class being recreated.
-  if {[::nsf::is class ::Users]} {
+  if {$preserveUsers} {
+    # Keep the class, minute objects, and queued retirement timer together.
+    set preservedMinutes [llength [::Users info instances]]
+    set savedTimeWindow [throttler timeWindow]
+  } elseif {$throttleInitMode eq "reload"} {
     if {[::Users exists retirement_queue]} {
       ::Users finish_retirements
     }
@@ -90,19 +156,40 @@ if {"async-cmd" ni [ns_job queues]} {
     set measureDestroy [::nsf::is object,type=::nx::Class ::Users]
     if {$measureDestroy} {
       ::Users public method destroy {} $throttleUsersDestroyBody
-      set ::throttle_mod::reload_destroy_work {0 0}
+      ::Users public object method decrRefCount $throttleDecrRefCountArgs $throttleDecrRefCountBody
+      set ::throttle_mod::reload_destroy_work {0 0 0}
     }
     try {
       set minuteObjects [::Users info instances]
       set throttleDestroyObjects [llength $minuteObjects]
+      if {$measureDestroy && $throttleDestroyObjects > 1} {
+        array set ::throttle_mod::reload_destroy_batch {}
+      }
       foreach obj $minuteObjects {
         $obj destroy
       }
       if {$measureDestroy} {
         set throttleDestroyWork $::throttle_mod::reload_destroy_work
+        if {[array size ::throttle_mod::reload_destroy_batch] > 0} {
+          # A surviving user has references outside the destroyed minutes.
+          # Settle the retired references before saving the live snapshot.
+          set throttleDestroyWork [::apply {{work} {
+            upvar #0 ::throttle_mod::reload_destroy_batch batch
+            set started [clock clicks -microseconds]
+            set now [clock seconds]
+            foreach {key entry} [array get batch] {
+              lassign $entry remaining refs hits
+              ::Users decrRefCount $key $hits $now [expr {$refs - $remaining}]
+            }
+            lassign $work keys elapsedUs calls
+            return [list $keys [expr {$elapsedUs + [clock clicks -microseconds] - $started}] \
+                         [expr {$calls + [array size batch]}]]
+          }} $throttleDestroyWork]
+        }
       }
     } finally {
-      unset -nocomplain obj minuteObjects measureDestroy ::throttle_mod::reload_destroy_work
+      unset -nocomplain obj minuteObjects measureDestroy \
+          ::throttle_mod::reload_destroy_work ::throttle_mod::reload_destroy_batch
     }
   }
   set throttleRetireDone [clock clicks -microseconds]
@@ -112,7 +199,9 @@ if {"async-cmd" ni [ns_job queues]} {
   # and their timers, so retain statistics rather than timer handles or
   # configuration parameters.
   if {$throttleInitMode eq "reload"} {
-    if {[::Users exists peer_count]} {
+    if {$preserveUsers} {
+      set savedUsers {}
+    } elseif {[::Users exists peer_count]} {
       set savedUsers [dump collect -live true]
     } else {
       set savedUsers [dump collect]
@@ -149,6 +238,9 @@ if {"async-cmd" ni [ns_job queues]} {
       ::Throttle ::ThrottleStat ::ThrottleTrace ::BanUser
       ::TraceLongCalls ::AsyncLogFile ::package_parameter ::throttle_mod::State
     } {
+      if {$preserveUsers && $obj in {::Users ::throttle_mod::State}} {
+        continue
+      }
       if {[::nsf::is object $obj]} {
         $obj destroy
       }
@@ -166,7 +258,7 @@ if {"async-cmd" ni [ns_job queues]} {
   }
 
   namespace eval ::throttle_mod {}
-  ::nx::Class create ::throttle_mod::State {
+  set stateDefinition {
     # These commands are also used by existing dump files and the controller.
     :public alias set -frame object ::set
     :public alias unset -frame object ::unset
@@ -180,6 +272,12 @@ if {"async-cmd" ni [ns_job queues]} {
       ns_log notice "[current object]: [join $args]"
     }
   }
+  if {$preserveUsers} {
+    ::throttle_mod::State eval $stateDefinition
+  } else {
+    ::nx::Class create ::throttle_mod::State $stateDefinition
+  }
+  unset stateDefinition
 
   #
   # Never block the following provided Sec-Fetch-Dest values.
@@ -1062,7 +1160,7 @@ if {"async-cmd" ni [ns_job queues]} {
   #
   # Class for the user tracking
 
-  ::apply $createDocumentedClass ::Users {
+  set usersDefinition {
     # This class is responsible for the user tracking and is defined only
     # in a separate Tcl thread named <code>throttle</code>.
     # For each minute within the specified <code>time-window</code> an instance
@@ -1078,6 +1176,13 @@ if {"async-cmd" ni [ns_job queues]} {
     :property point_in_time
     :public method point_in_time {} {return ${:point_in_time}}
   }
+  if {$preserveUsers} {
+    ::Users eval $usersDefinition
+    ::nsf::var::set ::Users __cmd(__initblock) $usersDefinition
+  } else {
+    ::apply $createDocumentedClass ::Users $usersDefinition
+  }
+  unset usersDefinition
   unset createDocumentedClass
   set usersInitBlock [::nsf::var::set ::Users __cmd(__initblock)]
   Users object mixins set ::throttle_mod::State
@@ -1086,11 +1191,13 @@ if {"async-cmd" ni [ns_job queues]} {
   # Make sure to always provide initialized aggregated values in case
   # that "dump read" fails to initialized these.
   #
-  Users set ip24 0
-  Users set auth24 0
-  Users set peer_count 0
-  Users set retirement_queue {}
-  Users set retirement_serial 0
+  if {!$preserveUsers} {
+    Users set ip24 0
+    Users set auth24 0
+    Users set peer_count 0
+    Users set retirement_queue {}
+    Users set retirement_serial 0
+  }
 
   Users public object method active {-full:switch}  {
     # Return a list of lists containing information about current
@@ -1778,33 +1885,8 @@ if {"async-cmd" ni [ns_job queues]} {
     lset :user_records($key) 1 [expr {$references eq "" ? 1 : $references + 1}]
   }
 
-  Users public object method decrRefCount {key hitcount now} {
-    lassign [:user_record $key] peer references smooth switches data
-    if {$references eq ""} {
-      ns_log notice "no refcount for $key available, probably explicit logout"
-      return
-    }
-
-    incr :hits($key) -$hitcount
-    if {$references > 1} {
-      lset :user_records($key) 1 [expr {$references - 1}]
-      return
-    }
-
-    set isIp [::xo::is_ip $key]
-    set pa [expr {$isIp ? $key : $peer eq "" ? "unknown" : $peer}]
-    if {$data ne ""} {
-      :left_community $key $pa $now [dict get $data community_id] $data inactive
-      :left_system $key $pa $now $data inactive
-    } else {
-      :left_system $key $pa $now {} inactive
-      if {!$isIp} {
-        set peerAddress [lindex [:user_record $pa] 0]
-        set address [expr {$peerAddress eq "" ? "" : "peer address $peerAddress"}]
-        ns_log warning "no community info for $key available $address"
-      }
-    }
-  }
+  Users public object method decrRefCount $throttleDecrRefCountArgs $throttleDecrRefCountBody
+  unset throttleDecrRefCountArgs throttleDecrRefCountBody
 
   Users public object method forget_community {community_id} {
     #
@@ -2066,8 +2148,78 @@ if {"async-cmd" ni [ns_job queues]} {
 
   ::throttle_mod::State create dump
   dump set file ${logdir}/throttle-data.dump
+  # With no configured key/value pool, keep the file checkpoint.
+  set checkpointPool [ns_config ns/server/[ns_info server]/acs/xotcl-request-monitor checkpointpool ""]
+  if {$checkpointPool ne "" && ([info commands ns_db] eq "" || $checkpointPool ni [ns_db pools])} {
+    ns_log warning "request-monitor: checkpoint pool '$checkpointPool' unavailable; using the file checkpoint"
+    set checkpointPool ""
+  }
+  dump set pool $checkpointPool
+  unset checkpointPool
+
+  dump object method read_database {} {
+    set prefix "throttle-[ns_md5 ${:file}]"
+    set db [ns_db gethandle -timeout 1 ${:pool}]
+    if {$db eq ""} {error "checkpoint pool has no available handle"}
+    try {
+      set row [ns_db 0or1row $db "GET $prefix-active"]
+      if {$row eq ""} {
+        return 0
+      }
+      lassign [ns_set get $row data] format bank timestamp
+      ns_set free $row
+      if {$format ne "1" || $bank ni {0 1} || ![string is wideinteger -strict $timestamp] || $timestamp <= 0} {
+        error "invalid checkpoint manifest"
+      }
+
+      # Read every chunk before changing live state. The file checkpoint
+      # can still be used if the database snapshot is incomplete.
+      set shards {}
+      for {set shard 0} {$shard < 256} {incr shard} {
+        set row [ns_db 1row $db "GET $prefix-$bank-$shard"]
+        set chunk [ns_set get $row data]
+        ns_set free $row
+        set entries [lindex $chunk end]
+        if {[lrange $entries 0 2] ne [list array set ::throttle_mod::timestamps::shard$shard]
+            || [llength $entries] != 4 || [llength [lindex $entries 3]] % 2 != 0
+            || ($shard != 0 && [llength $chunk] != 1)} {
+          error "invalid checkpoint shard $shard"
+        }
+        lappend shards [lindex $entries 3]
+        if {$shard == 0} {
+          set userState [lrange $chunk 0 end-1]
+        }
+      }
+    } finally {
+      ns_db releasehandle $db
+    }
+
+    foreach command $userState {
+      if {([lrange $command 0 1] eq {::Users set} && [llength $command] == 4)
+          || ([lrange $command 0 2] eq {::Users array set} && [llength $command] == 5
+              && [llength [lindex $command 4]] % 2 == 0)} {
+        continue
+      }
+      error "invalid checkpoint user state"
+    }
+    foreach command $userState {
+      {*}$command
+    }
+    set shard 0
+    foreach entries $shards {
+      array set ::throttle_mod::timestamps::shard$shard $entries
+      incr shard
+    }
+    return $timestamp
+  }
+
   dump public object method read {} {
-    if {[ad_file readable ${:file}]} {
+    set timestamp 0
+    if {${:pool} ne "" && [catch {set timestamp [:read_database]} errorMsg]} {
+      ns_log warning "request-monitor: could not read database checkpoint: $errorMsg"
+    }
+    if {$timestamp == 0 && [ad_file readable ${:file}]} {
+      set timestamp [ad_file mtime ${:file}]
       # in case of disk-full, the file might be damaged, so make sure,
       # we can continue
       if {[catch {source ${:file}} errorMsg]} {
@@ -2084,7 +2236,7 @@ if {"async-cmd" ni [ns_job queues]} {
     # When old data is restored, don't trust user-info unless it is
     # very recent (e.g. younger than 3 munutes)
     #
-    if {[ad_file readable ${:file}] && ([clock seconds] - [ad_file mtime ${:file}] > 180)} {
+    if {$timestamp > 0 && [clock seconds] - $timestamp > 180} {
       Users discard_communities
     }
   }
@@ -2118,7 +2270,50 @@ if {"async-cmd" ni [ns_job queues]} {
     return $cmds
   }
 
-  dump public object method write_chunk {temporary path shard cmds} {
+  dump object method write_chunk {temporary path shard cmds {pool ""}} {
+    if {$pool ne ""} {
+      set state request-monitor:dump-state
+      set bankKey [list $temporary bank]
+      set prefix "throttle-[ns_md5 $path]"
+      set db [ns_db gethandle -timeout 1 $pool]
+      if {$db eq ""} {
+        error "checkpoint pool has no available handle"
+      }
+      try {
+        if {$shard == 0} {
+          set bank 0
+          set row [ns_db 0or1row $db "GET $prefix-active"]
+          if {$row ne ""} {
+            set bank [expr {[lindex [ns_set get $row data] 1] eq "0" ? 1 : 0}]
+            ns_set free $row
+          }
+          nsv_set $state $bankKey $bank
+        } else {
+          set bank [nsv_get $state $bankKey]
+        }
+        set records [list $prefix-$bank-$shard $cmds]
+        if {$shard == 255} {
+          # Publish only after all chunks have been written.
+          lappend records $prefix-active [list 1 $bank [clock seconds]]
+        }
+        if {![catch {ns_db bindinfo $db -types} types] && "scalar" in $types} {
+          foreach {key data} $records {
+            ns_db dml $db -bindvars {PUT :key :data}
+          }
+        } else {
+          set driver [ns_config ns/db/pool/$pool driver $pool]
+          set delimiter [ns_config ns/db/driver/$driver delimiter \
+                             [ns_config ns/db/pool/$driver delimiter ""]]
+          if {$delimiter eq ""} {set delimiter [format %c 10]}
+          foreach {key data} $records {
+            ns_db dml $db "PUT $key${delimiter}$data"
+          }
+        }
+      } finally {
+        ns_db releasehandle $db
+      }
+      return
+    }
     set mode [expr {$shard == 0 ? {WRONLY CREAT EXCL} : {WRONLY APPEND}}]
     set out [open $temporary $mode 0600]
     try {
@@ -2133,13 +2328,13 @@ if {"async-cmd" ni [ns_job queues]} {
     }
   }
 
-  dump public object method checkpoint_chunk {path temporary shard} {
+  dump public object method checkpoint_chunk {path temporary shard {pool ""}} {
     set state request-monitor:dump-state
     set pending request-monitor:dump-pending
     if {$shard > 0} {
       if {![nsv_get $state $temporary status]} {return}
       if {$status eq "writing"} {
-        after 10 [list ::dump checkpoint_chunk $path $temporary $shard]
+        after 10 [list ::dump checkpoint_chunk $path $temporary $shard $pool]
         return
       }
     }
@@ -2153,8 +2348,8 @@ if {"async-cmd" ni [ns_job queues]} {
       set copyDone [clock clicks -microseconds]
       # Copy this procedure body into the job. The job interpreter need
       # not have the worker's objects and owns all normal file I/O.
-      set command [list apply [list {temporary path shard cmds} [:info object method body write_chunk]] \
-                       $temporary $path $shard $cmds]
+      set command [list apply [list {temporary path shard cmds pool} [:info object method body write_chunk]] \
+                       $temporary $path $shard $cmds $pool]
       nsv_set $state $temporary writing
       ns_job queue -detached async-cmd [list apply {{command state pending temporary path shard} {
         set keepGoing false
@@ -2169,6 +2364,7 @@ if {"async-cmd" ni [ns_job queues]} {
           } else {
             catch {file delete -- $temporary}
             nsv_unset -nocomplain $state $temporary
+            nsv_unset -nocomplain $state [list $temporary bank]
             nsv_incr $pending $path -1
           }
         }
@@ -2179,11 +2375,12 @@ if {"async-cmd" ni [ns_job queues]} {
           checkpoint_copy_us [expr {$copyDone - $copyStarted}] \
           checkpoint_enqueue_us [expr {[clock clicks -microseconds] - $copyDone}]
       if {$shard < 255} {
-        after 10 [list ::dump checkpoint_chunk $path $temporary [expr {$shard + 1}]]
+        after 10 [list ::dump checkpoint_chunk $path $temporary [expr {$shard + 1}] $pool]
       }
     } on error {message} {
       catch {file delete -- $temporary}
       nsv_unset -nocomplain $state $temporary
+      nsv_unset -nocomplain $state [list $temporary bank]
       nsv_incr $pending $path -1
       ns_log warning "request-monitor: could not queue throttle dump: $message"
     }
@@ -2201,7 +2398,7 @@ if {"async-cmd" ni [ns_job queues]} {
 
     set temporary $path.[ns_uuid].tmp
     if {!$sync} {
-      :checkpoint_chunk $path $temporary 0
+      :checkpoint_chunk $path $temporary 0 ${:pool}
       return
     }
     try {
@@ -2209,20 +2406,26 @@ if {"async-cmd" ni [ns_job queues]} {
         set cmds [expr {$shard == 0 ? [:collect] : {}}]
         set var ::throttle_mod::timestamps::shard$shard
         lappend cmds [list array set $var [array get $var]]
-        :write_chunk $temporary $path $shard $cmds
+        :write_chunk $temporary $path $shard $cmds ${:pool}
       }
     } on error {message} {
       ns_log warning "request-monitor: could not save throttle dump: $message"
     } finally {
       catch {file delete -- $temporary}
+      nsv_unset -nocomplain request-monitor:dump-state [list $temporary bank]
       nsv_incr $pending $path -1
     }
   }
 
   # initialization of Users class object
   #Users perDayCleanup
-  ::nx::Object create Users::users
-  Users set last_mkey ""
+  if {$preserveUsers} {
+    throttler timeWindow $savedTimeWindow
+    unset savedTimeWindow
+  } else {
+    ::nx::Object create Users::users
+    Users set last_mkey ""
+  }
 
   # for debugging purposes: return all running timers
   proc showTimers {} {
@@ -2315,8 +2518,10 @@ if {"async-cmd" ni [ns_job queues]} {
       {*}$command
     }
     unset -nocomplain savedUsers command
-    Users import_user_records
-    if {[Users import_timestamps]} {
+    if {!$preserveUsers} {
+      Users import_user_records
+    }
+    if {!$preserveUsers && [Users import_timestamps]} {
       Users compute_nr_users_per_day
     } elseif {![array exists ::throttle_mod::timestamps::authenticated]} {
       # On upgrade, index the existing shards during the regular expiry
@@ -2455,16 +2660,17 @@ if {"async-cmd" ni [ns_job queues]} {
         retire_drain_us [expr {$throttleRetirementDrainDone - $throttleTraceRemovalDone}] \
         retire_destroy_us $destroyUs retire_destroy_objects $throttleDestroyObjects]
     if {$throttleDestroyWork ne {}} {
-      lassign $throttleDestroyWork destroyKeys refCountUs
+      lassign $throttleDestroyWork destroyKeys refCountUs refCountCalls
       lappend throttleRetireTimings retire_destroy_refcount_us $refCountUs \
           retire_destroy_teardown_us [expr {$destroyUs - $refCountUs}] \
-          retire_destroy_keys $destroyKeys
-      unset destroyKeys refCountUs
+          retire_destroy_keys $destroyKeys retire_destroy_refcount_calls $refCountCalls
+      unset destroyKeys refCountUs refCountCalls
     }
     unset destroyUs
   }
   ns_log notice "request-monitor: throttle initialization [list \
       mode $throttleInitMode \
+      minute_buckets_preserved $preservedMinutes \
       retire_us [expr {$throttleRetireDone - $throttleInitStart}] \
       {*}$throttleRetireTimings \
       snapshot_us [expr {$throttleSnapshotDone - $throttleRetireDone}] \
@@ -2474,7 +2680,7 @@ if {"async-cmd" ni [ns_job queues]} {
       dump_us [expr {$throttleDumpDone - $throttleCountersDone}] \
       finalize_us [expr {$throttleInitDone - $throttleDumpDone}] \
       total_us [expr {$throttleInitDone - $throttleInitStart}]]"
-  unset throttleInitMode throttleInitStart throttleTraceRemovalDone throttleRetirementDrainDone \
+  unset throttleInitMode preserveUsers preservedMinutes throttleInitStart throttleTraceRemovalDone throttleRetirementDrainDone \
       throttleRetireDone throttleRetireTimings throttleDestroyObjects throttleDestroyWork \
       throttleSnapshotDone throttleSnapshotTimings \
       throttleRebuildDone throttleCountersDone throttleDumpDone throttleInitDone
@@ -2502,6 +2708,13 @@ if {"async-cmd" ni [ns_job queues]} {
   It can be subclassed to define e.g. different kinds of throttling policies for
   different kind of request keys. Note that the throttle thread itself
   does not block, only the connection thread blocks if necessary (on throttles).
+  <p>
+  Live minute buckets and user accounting stay in the throttle worker
+  across code reloads. Restart checkpoints use the original dump file by
+  default. To use Berkeley DB or LMDB, configure a dedicated writable
+  key/value pool without duplicate keys and set <code>checkpointpool</code>
+  in <code>ns/server/$server/acs/xotcl-request-monitor</code> to its name.
+  The file checkpoint can seed the worker if no database checkpoint exists.
   <p>
   The controlling thread contains the classes
   <a href='/xotcl/show-object?object=%3a%3athrottle+do+%3a%3aUsers'>Users</a>,
