@@ -26,6 +26,8 @@ if {"async-cmd" ni [ns_job queues]} {
     }
     unset command isObject
   }
+  set throttleTraceRemovalDone [clock clicks -microseconds]
+  set throttleRetirementDrainDone $throttleTraceRemovalDone
 
   # Retire populated per-minute Users instances before recreating the
   # worker classes. Each destructor calls Users decrRefCount to update
@@ -41,6 +43,7 @@ if {"async-cmd" ni [ns_job queues]} {
     if {[::Users exists retirement_queue]} {
       ::Users finish_retirements
     }
+    set throttleRetirementDrainDone [clock clicks -microseconds]
     foreach obj [::Users info instances] {
       $obj destroy
     }
@@ -2414,9 +2417,17 @@ if {"async-cmd" ni [ns_job queues]} {
   unset scope
 
   set throttleInitDone [clock clicks -microseconds]
+  set throttleRetireTimings {}
+  if {$throttleInitMode eq "reload"} {
+    set throttleRetireTimings [list \
+        retire_traces_us [expr {$throttleTraceRemovalDone - $throttleInitStart}] \
+        retire_drain_us [expr {$throttleRetirementDrainDone - $throttleTraceRemovalDone}] \
+        retire_destroy_us [expr {$throttleRetireDone - $throttleRetirementDrainDone}]]
+  }
   ns_log notice "request-monitor: throttle initialization [list \
       mode $throttleInitMode \
       retire_us [expr {$throttleRetireDone - $throttleInitStart}] \
+      {*}$throttleRetireTimings \
       snapshot_us [expr {$throttleSnapshotDone - $throttleRetireDone}] \
       {*}$throttleSnapshotTimings \
       rebuild_us [expr {$throttleRebuildDone - $throttleSnapshotDone}] \
@@ -2424,7 +2435,8 @@ if {"async-cmd" ni [ns_job queues]} {
       dump_us [expr {$throttleDumpDone - $throttleCountersDone}] \
       finalize_us [expr {$throttleInitDone - $throttleDumpDone}] \
       total_us [expr {$throttleInitDone - $throttleInitStart}]]"
-  unset throttleInitMode throttleInitStart throttleRetireDone throttleSnapshotDone throttleSnapshotTimings \
+  unset throttleInitMode throttleInitStart throttleTraceRemovalDone throttleRetirementDrainDone \
+      throttleRetireDone throttleRetireTimings throttleSnapshotDone throttleSnapshotTimings \
       throttleRebuildDone throttleCountersDone throttleDumpDone throttleInitDone
 
   #ns_log notice "============== Thread initialized ===================="
