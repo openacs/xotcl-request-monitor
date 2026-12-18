@@ -2150,12 +2150,27 @@ if {"async-cmd" ni [ns_job queues]} {
   dump set file ${logdir}/throttle-data.dump
   # With no configured key/value pool, keep the file checkpoint.
   set checkpointPool [ns_config ns/server/[ns_info server]/acs/xotcl-request-monitor checkpointpool ""]
-  if {$checkpointPool ne "" && ([info commands ns_db] eq "" || $checkpointPool ni [ns_db pools])} {
-    ns_log warning "request-monitor: checkpoint pool '$checkpointPool' unavailable; using the file checkpoint"
+  if {$checkpointPool ne "" && [catch {
+    if {[info commands ns_db] eq "" || $checkpointPool ni [ns_db pools]} {
+      error "pool unavailable"
+    }
+    set checkpointDb [ns_db gethandle -timeout 1 $checkpointPool]
+    if {$checkpointDb eq ""} {
+      error "no database handle available"
+    }
+    try {
+      if {[catch {ns_db bindinfo $checkpointDb -types} checkpointTypes] || "scalar" ni $checkpointTypes} {
+        error "NaviServer and the database driver must support scalar bindvars"
+      }
+    } finally {
+      ns_db releasehandle $checkpointDb
+    }
+  } checkpointError]} {
+    ns_log warning "request-monitor: using the file checkpoint because pool '$checkpointPool' failed validation ($checkpointError)"
     set checkpointPool ""
   }
   dump set pool $checkpointPool
-  unset checkpointPool
+  unset -nocomplain checkpointPool checkpointDb checkpointTypes checkpointError
 
   dump object method read_database {} {
     set prefix "throttle-[ns_md5 ${:file}]"
@@ -2296,18 +2311,8 @@ if {"async-cmd" ni [ns_job queues]} {
           # Publish only after all chunks have been written.
           lappend records $prefix-active [list 1 $bank [clock seconds]]
         }
-        if {![catch {ns_db bindinfo $db -types} types] && "scalar" in $types} {
-          foreach {key data} $records {
-            ns_db dml $db -bindvars {PUT :key :data}
-          }
-        } else {
-          set driver [ns_config ns/db/pool/$pool driver $pool]
-          set delimiter [ns_config ns/db/driver/$driver delimiter \
-                             [ns_config ns/db/pool/$driver delimiter ""]]
-          if {$delimiter eq ""} {set delimiter [format %c 10]}
-          foreach {key data} $records {
-            ns_db dml $db "PUT $key${delimiter}$data"
-          }
+        foreach {key data} $records {
+          ns_db dml $db -bindvars {PUT :key :data}
         }
       } finally {
         ns_db releasehandle $db
@@ -2714,7 +2719,10 @@ if {"async-cmd" ni [ns_job queues]} {
   default. To use Berkeley DB or LMDB, configure a dedicated writable
   key/value pool without duplicate keys and set <code>checkpointpool</code>
   in <code>ns/server/$server/acs/xotcl-request-monitor</code> to its name.
-  The file checkpoint can seed the worker if no database checkpoint exists.
+  Database checkpoints require scalar <code>ns_db dml -bindvars</code> support
+  in NaviServer and the driver. If the pool fails this check, the monitor
+  uses file checkpoints. A file checkpoint can seed the worker if no
+  database checkpoint exists.
   <p>
   The controlling thread contains the classes
   <a href='/xotcl/show-object?object=%3a%3athrottle+do+%3a%3aUsers'>Users</a>,
