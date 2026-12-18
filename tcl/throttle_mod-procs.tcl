@@ -58,6 +58,7 @@ if {"async-cmd" ni [ns_job queues]} {
     } else {
       set savedUsers [dump collect]
     }
+    set throttleUserCopyDone [clock clicks -microseconds]
     set savedCounters {}
     set savedUrlEpoch [UrlCounter set seconds]
     foreach counter [Counter info instances -closure] {
@@ -73,6 +74,7 @@ if {"async-cmd" ni [ns_job queues]} {
       }
     }
     unset -nocomplain counter var
+    set throttleCounterCopyDone [clock clicks -microseconds]
   }
   # Destroy the old worker objects after collecting their state. The first
   # reload can encounter XOTcl instances, whose destructors must run while
@@ -95,6 +97,14 @@ if {"async-cmd" ni [ns_job queues]} {
     unset -nocomplain obj class
   }
   set throttleSnapshotDone [clock clicks -microseconds]
+  set throttleSnapshotTimings {}
+  if {$throttleInitMode eq "reload"} {
+    set throttleSnapshotTimings [list \
+        snapshot_users_us [expr {$throttleUserCopyDone - $throttleRetireDone}] \
+        snapshot_counters_us [expr {$throttleCounterCopyDone - $throttleUserCopyDone}] \
+        snapshot_destroy_us [expr {$throttleSnapshotDone - $throttleCounterCopyDone}]]
+    unset throttleUserCopyDone throttleCounterCopyDone
+  }
 
   namespace eval ::throttle_mod {}
   ::nx::Class create ::throttle_mod::State {
@@ -2408,13 +2418,14 @@ if {"async-cmd" ni [ns_job queues]} {
       mode $throttleInitMode \
       retire_us [expr {$throttleRetireDone - $throttleInitStart}] \
       snapshot_us [expr {$throttleSnapshotDone - $throttleRetireDone}] \
+      {*}$throttleSnapshotTimings \
       rebuild_us [expr {$throttleRebuildDone - $throttleSnapshotDone}] \
       counters_us [expr {$throttleCountersDone - $throttleRebuildDone}] \
       dump_us [expr {$throttleDumpDone - $throttleCountersDone}] \
       finalize_us [expr {$throttleInitDone - $throttleDumpDone}] \
       total_us [expr {$throttleInitDone - $throttleInitStart}]]"
-  unset throttleInitMode throttleInitStart throttleRetireDone throttleSnapshotDone throttleRebuildDone \
-      throttleCountersDone throttleDumpDone throttleInitDone
+  unset throttleInitMode throttleInitStart throttleRetireDone throttleSnapshotDone throttleSnapshotTimings \
+      throttleRebuildDone throttleCountersDone throttleDumpDone throttleInitDone
 
   #ns_log notice "============== Thread initialized ===================="
 
