@@ -16,6 +16,46 @@ if {"async-cmd" ni [ns_job queues]} {
   set throttleInitStart [clock clicks -microseconds]
   set throttleInitMode [expr {[::nsf::is class ::Users] ? "reload" : "startup"}]
 
+  # Install this body on the old NX class during reload as well, so the
+  # first reload after deployment can measure the instances it retires.
+  set throttleUsersDestroyBody {
+    if {[info exists :heartbeat]} {after cancel ${:heartbeat}}
+    set class [current class]
+    set retirementStarted ""
+    if {[info exists ::throttle_mod::timing_depth] && $::throttle_mod::timing_depth > 0} {
+      set retirementStarted [clock clicks -microseconds]
+    }
+    if {[Users exists last_mkey] && [Users set last_mkey] eq [current object]} {
+      Users set last_mkey ""
+    }
+    set retired 0
+    if {[info exists :active]} {
+      set now [clock seconds]
+      set retired [dict size ${:active}]
+      set measureReload [info exists ::throttle_mod::reload_destroy_work]
+      if {$measureReload} {
+        set started [clock clicks -microseconds]
+      }
+      dict for {key hits} ${:active} {
+        $class decrRefCount $key $hits $now
+      }
+      if {$measureReload} {
+        set elapsed [expr {[clock clicks -microseconds] - $started}]
+        lassign $::throttle_mod::reload_destroy_work keys elapsedUs
+        set ::throttle_mod::reload_destroy_work \
+            [list [expr {$keys + $retired}] [expr {$elapsedUs + $elapsed}]]
+      }
+    }
+    try {
+      next
+    } finally {
+      if {$retirementStarted ne ""} {
+        lappend ::throttle_mod::timing_retirement $retired \
+            [expr {[clock clicks -microseconds] - $retirementStarted}] 1
+      }
+    }
+  }
+
   # Remove our old execution traces before retiring and recreating objects.
   if {[info exists ::throttle_mod::timed_commands]} {
     foreach {command isObject} $::throttle_mod::timed_commands {
@@ -28,6 +68,8 @@ if {"async-cmd" ni [ns_job queues]} {
   }
   set throttleTraceRemovalDone [clock clicks -microseconds]
   set throttleRetirementDrainDone $throttleTraceRemovalDone
+  set throttleDestroyObjects 0
+  set throttleDestroyWork {}
 
   # Retire populated per-minute Users instances before recreating the
   # worker classes. Each destructor calls Users decrRefCount to update
@@ -44,10 +86,24 @@ if {"async-cmd" ni [ns_job queues]} {
       ::Users finish_retirements
     }
     set throttleRetirementDrainDone [clock clicks -microseconds]
-    foreach obj [::Users info instances] {
-      $obj destroy
+    # Older XOTcl workers use their original destructors on migration.
+    set measureDestroy [::nsf::is object,type=::nx::Class ::Users]
+    if {$measureDestroy} {
+      ::Users public method destroy {} $throttleUsersDestroyBody
+      set ::throttle_mod::reload_destroy_work {0 0}
     }
-    unset -nocomplain obj
+    try {
+      set minuteObjects [::Users info instances]
+      set throttleDestroyObjects [llength $minuteObjects]
+      foreach obj $minuteObjects {
+        $obj destroy
+      }
+      if {$measureDestroy} {
+        set throttleDestroyWork $::throttle_mod::reload_destroy_work
+      }
+    } finally {
+      unset -nocomplain obj minuteObjects measureDestroy ::throttle_mod::reload_destroy_work
+    }
   }
   set throttleRetireDone [clock clicks -microseconds]
 
@@ -1681,34 +1737,8 @@ if {"async-cmd" ni [ns_job queues]} {
     return 0
   }
 
-  Users public method destroy {} {
-    if {[info exists :heartbeat]} {after cancel ${:heartbeat}}
-    set class [current class]
-    set retirementStarted ""
-    if {[info exists ::throttle_mod::timing_depth] && $::throttle_mod::timing_depth > 0} {
-      set retirementStarted [clock clicks -microseconds]
-    }
-    #ns_log notice "=== [current object] destroy [array names :active]"
-    if {[Users exists last_mkey] && [Users set last_mkey] eq [current object]} {
-      Users set last_mkey ""
-    }
-    set retired 0
-    if {[info exists :active]} {
-      set now [clock seconds]
-      set retired [dict size ${:active}]
-      dict for {key hits} ${:active} {
-        $class decrRefCount $key $hits $now
-      }
-    }
-    try {
-      next
-    } finally {
-      if {$retirementStarted ne ""} {
-        lappend ::throttle_mod::timing_retirement $retired \
-            [expr {[clock clicks -microseconds] - $retirementStarted}] 1
-      }
-    }
-  }
+  Users public method destroy {} $throttleUsersDestroyBody
+  unset throttleUsersDestroyBody
   Users public object method expSmooth {ts key} {
     set mins [expr {$ts/60}]
     if {![info exists :user_records($key)]} {
@@ -2419,10 +2449,19 @@ if {"async-cmd" ni [ns_job queues]} {
   set throttleInitDone [clock clicks -microseconds]
   set throttleRetireTimings {}
   if {$throttleInitMode eq "reload"} {
+    set destroyUs [expr {$throttleRetireDone - $throttleRetirementDrainDone}]
     set throttleRetireTimings [list \
         retire_traces_us [expr {$throttleTraceRemovalDone - $throttleInitStart}] \
         retire_drain_us [expr {$throttleRetirementDrainDone - $throttleTraceRemovalDone}] \
-        retire_destroy_us [expr {$throttleRetireDone - $throttleRetirementDrainDone}]]
+        retire_destroy_us $destroyUs retire_destroy_objects $throttleDestroyObjects]
+    if {$throttleDestroyWork ne {}} {
+      lassign $throttleDestroyWork destroyKeys refCountUs
+      lappend throttleRetireTimings retire_destroy_refcount_us $refCountUs \
+          retire_destroy_teardown_us [expr {$destroyUs - $refCountUs}] \
+          retire_destroy_keys $destroyKeys
+      unset destroyKeys refCountUs
+    }
+    unset destroyUs
   }
   ns_log notice "request-monitor: throttle initialization [list \
       mode $throttleInitMode \
@@ -2436,7 +2475,8 @@ if {"async-cmd" ni [ns_job queues]} {
       finalize_us [expr {$throttleInitDone - $throttleDumpDone}] \
       total_us [expr {$throttleInitDone - $throttleInitStart}]]"
   unset throttleInitMode throttleInitStart throttleTraceRemovalDone throttleRetirementDrainDone \
-      throttleRetireDone throttleRetireTimings throttleSnapshotDone throttleSnapshotTimings \
+      throttleRetireDone throttleRetireTimings throttleDestroyObjects throttleDestroyWork \
+      throttleSnapshotDone throttleSnapshotTimings \
       throttleRebuildDone throttleCountersDone throttleDumpDone throttleInitDone
 
   #ns_log notice "============== Thread initialized ===================="
