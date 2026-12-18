@@ -1376,19 +1376,28 @@ if {"async-cmd" ni [ns_job queues]} {
 
   Users public object method finish_retirements {} {
     # Snapshot, reload and shutdown need fully settled accounting.
+    set started [clock clicks -microseconds]
     if {[info exists :retirement_timer]} {
       after cancel ${:retirement_timer}
       unset :retirement_timer
     }
     upvar #0 ::throttle_mod::minute_retirements pending
+    set keys 0
     foreach id ${:retirement_queue} {
       set when [set :retirement_at($id)]
+      incr keys [dict size $pending($id)]
       dict for {key hits} $pending($id) {
         :decrRefCount $key $hits $when
       }
       unset pending($id) :retirement_at($id)
     }
     set :retirement_queue {}
+    if {$keys > 0} {
+      # The minute objects were already destroyed when queued for retirement.
+      lappend ::throttle_mod::timing_retirement $keys \
+          [expr {[clock clicks -microseconds] - $started}] 0
+    }
+    return {}
   }
 
   Users public object method community_access {requester pa community_id} {
@@ -1789,6 +1798,8 @@ if {"async-cmd" ni [ns_job queues]} {
 
   Users public object method user_record_checkpoint {} {
     # Keep disk checkpoints compatible with the previous worker layout.
+    set started [clock clicks -microseconds]
+    set count [array size :user_records]
     set fields {pa {} refcount {} expSmooth {} switches {} user_in_community {}}
     foreach {key record} [array get :user_records] {
       foreach field {pa refcount expSmooth switches user_in_community} value $record {
@@ -1803,6 +1814,8 @@ if {"async-cmd" ni [ns_job queues]} {
         lappend commands [list ::Users array set $field $entries]
       }
     }
+    lappend ::throttle_mod::timing_maintenance checkpoint_user_records $count \
+        checkpoint_user_records_us [expr {[clock clicks -microseconds] - $started}]
     return $commands
   }
 
@@ -1906,12 +1919,19 @@ if {"async-cmd" ni [ns_job queues]} {
     # Purge stale entries (maintenance only)
     #
 
-    #ns_log notice "=== time_window_cleanup"
+    set started [clock clicks -microseconds]
     :finish_retirements
+    set retired [clock clicks -microseconds]
     set now [clock seconds]
     set maxdiff [expr {[throttler timeWindow] * 60}]
 
-    foreach {key record} [array get :user_records] {
+    set snapshotStarted [clock clicks -microseconds]
+    set records [array get :user_records]
+    set scanStarted [clock clicks -microseconds]
+    set scanned [expr {[llength $records] / 2}]
+    set lookups 0
+    set stale 0
+    foreach {key record} $records {
       lassign $record peer references smooth switches data
       if {$peer eq ""} {
         if {$references ne ""} {
@@ -1919,12 +1939,22 @@ if {"async-cmd" ni [ns_job queues]} {
           :store_user_record $key $record
         }
       } else {
+        incr lookups
         set last [:last_click $key]
         if {$last == 0 || $now - $last > $maxdiff} {
+          incr stale
           :store_user_record $key [list {} {} {} {} $data]
         }
       }
     }
+    unset records
+    lappend ::throttle_mod::timing_maintenance \
+        window_retire_us [expr {$retired - $started}] \
+        window_snapshot_us [expr {$scanStarted - $snapshotStarted}] \
+        window_scan_us [expr {[clock clicks -microseconds] - $scanStarted}] \
+        window_user_records_scanned $scanned window_timestamp_lookups $lookups \
+        window_stale_user_records $stale
+    return
   }
 
   Users public object method expire_timestamp_shard {shard cutoff} {
@@ -1932,6 +1962,7 @@ if {"async-cmd" ni [ns_job queues]} {
     upvar #0 ::throttle_mod::timestamps::authenticated authenticated
     upvar #0 ::throttle_mod::timestamps::index_remaining indexRemaining
     set buildIndex [info exists indexRemaining]
+    set scanned [array size entries]
     foreach key [array names entries] {
       if {$entries($key) < $cutoff} {
         unset entries($key)
@@ -1948,6 +1979,10 @@ if {"async-cmd" ni [ns_job queues]} {
     if {$buildIndex && [incr indexRemaining -1] == 0} {
       unset indexRemaining
     }
+    lappend ::throttle_mod::timing_maintenance timestamp_shard $shard \
+        timestamp_keys_scanned $scanned \
+        timestamp_keys_expired [expr {$scanned - [array size entries]}]
+    return
   }
 
   Users public object method expire_next_timestamp_shard {shard} {
@@ -1958,8 +1993,13 @@ if {"async-cmd" ni [ns_job queues]} {
   }
 
   Users public object method perDayCleanup {} {
+    # Daily timestamp expiry is handled by the separate shard timer.
     :time_window_cleanup
-    dump write
+    set started [clock clicks -microseconds]
+    set result [dump write]
+    lappend ::throttle_mod::timing_maintenance daily_checkpoint_us \
+        [expr {[clock clicks -microseconds] - $started}]
+    return $result
   }
 
   namespace eval throttle_mod {}
@@ -2061,9 +2101,13 @@ if {"async-cmd" ni [ns_job queues]} {
       }
     }
     try {
+      set started [clock clicks -microseconds]
       set cmds [expr {$shard == 0 ? [:collect] : {}}]
       set var ::throttle_mod::timestamps::shard$shard
+      set count [array size $var]
+      set copyStarted [clock clicks -microseconds]
       lappend cmds [list array set $var [array get $var]]
+      set copyDone [clock clicks -microseconds]
       # Copy this procedure body into the job. The job interpreter need
       # not have the worker's objects and owns all normal file I/O.
       set command [list apply [list {temporary path shard cmds} [:info object method body write_chunk]] \
@@ -2086,6 +2130,11 @@ if {"async-cmd" ni [ns_job queues]} {
           }
         }
       }} $command $state $pending $temporary $path $shard]
+      lappend ::throttle_mod::timing_maintenance \
+          checkpoint_shard $shard checkpoint_timestamp_keys $count \
+          checkpoint_collect_us [expr {$copyStarted - $started}] \
+          checkpoint_copy_us [expr {$copyDone - $copyStarted}] \
+          checkpoint_enqueue_us [expr {[clock clicks -microseconds] - $copyDone}]
       if {$shard < 255} {
         after 10 [list ::dump checkpoint_chunk $path $temporary [expr {$shard + 1}]]
       }
@@ -2265,12 +2314,13 @@ if {"async-cmd" ni [ns_job queues]} {
 
   # These execution traces run in the throttle worker. They see the
   # object calls made by both synchronous sends and the monitor's timers.
-  # Accumulate minute-object retirements in the outermost call so that
-  # a purge of several objects produces one diagnostic.
+  # Accumulate retirement and maintenance details in the outermost call
+  # so that nested cleanup and checkpoint steps produce one diagnostic.
   proc ::throttle_mod::worker_timing {target isObject command args} {
     variable timing_depth
     variable timing_started
     variable timing_retirement
+    variable timing_maintenance
     variable timing_window
     variable timing_count
 
@@ -2278,6 +2328,7 @@ if {"async-cmd" ni [ns_job queues]} {
       if {[incr timing_depth] == 1} {
         set timing_started [clock clicks -microseconds]
         set timing_retirement {}
+        set timing_maintenance {}
       }
       return
     }
@@ -2322,6 +2373,7 @@ if {"async-cmd" ni [ns_job queues]} {
       lappend fields retirement_us $retirementUs retired_objects $retiredObjects \
           retired_keys $retiredKeys
     }
+    lappend fields {*}$timing_maintenance
     ns_log notice "request-monitor: slow throttle worker $fields"
   }
 
